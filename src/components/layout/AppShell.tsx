@@ -32,6 +32,7 @@ type AppShellProps = {
 
 const NAVIGATION_MIN_VISIBLE_MS = 180;
 const NAVIGATION_MAX_VISIBLE_MS = 5000;
+const APP_STARTUP_DATA_READY_EVENT = "naiadd:startup-data-ready";
 
 export default function AppShell({
   profile,
@@ -45,6 +46,12 @@ export default function AppShell({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [navigationLoading, setNavigationLoading] = useState(false);
+  const [startupLoading, setStartupLoading] = useState(() => {
+    const startupWindow = window as Window & {
+      __NAIADD_APP_DATA_READY__?: boolean;
+    };
+    return !startupWindow.__NAIADD_APP_DATA_READY__;
+  });
   const navigationStartedAtRef = useRef(0);
   const pendingSectionRef = useRef<AppRouteId | null>(null);
   const navigationTimersRef = useRef<number[]>([]);
@@ -71,6 +78,24 @@ export default function AppShell({
 
   const displayName = getDisplayName(profile);
   const visibleNavigation = getVisibleNavigation(profile.role);
+
+  useEffect(() => {
+    const startupWindow = window as Window & {
+      __NAIADD_APP_DATA_READY__?: boolean;
+    };
+
+    if (startupWindow.__NAIADD_APP_DATA_READY__) {
+      setStartupLoading(false);
+      return;
+    }
+
+    const handleStartupReady = () => setStartupLoading(false);
+    window.addEventListener(APP_STARTUP_DATA_READY_EVENT, handleStartupReady);
+
+    return () => {
+      window.removeEventListener(APP_STARTUP_DATA_READY_EVENT, handleStartupReady);
+    };
+  }, []);
 
   useEffect(() => {
     const refresh = () => setSurveySession(loadSurveySession(profile.uid));
@@ -131,7 +156,7 @@ export default function AppShell({
 
   const performNavigation = useCallback(
     (section: AppRouteId) => {
-      if (section === activeSection || navigationLoading) {
+      if (startupLoading || section === activeSection || navigationLoading) {
         setMobileMenuOpen(false);
         setProfileMenuOpen(false);
         return;
@@ -166,6 +191,7 @@ export default function AppShell({
       clearNavigationScheduling,
       navigationLoading,
       onSectionChange,
+      startupLoading,
     ],
   );
 
@@ -223,7 +249,7 @@ export default function AppShell({
   ];
 
   function navigateWorkflow(step: DataEntryStep) {
-    if (navigationLoading) return;
+    if (startupLoading || navigationLoading) return;
 
     const nextSession = saveSurveySession({
       ...surveySession,
@@ -269,7 +295,15 @@ export default function AppShell({
 
   return (
     <div className="app-shell">
-      <NavigationLoadingOverlay visible={navigationLoading} />
+      <NavigationLoadingOverlay
+        visible={startupLoading || navigationLoading}
+        title={startupLoading ? "Loading NAIADD" : "Loading"}
+        message={
+          startupLoading
+            ? "Preparing survey and release data"
+            : "Preparing the selected page"
+        }
+      />
 
       <header className="app-topbar">
         <div className="app-topbar-left">

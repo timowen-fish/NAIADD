@@ -152,6 +152,21 @@ const EMPTY_DASHBOARD_SUMMARY: DashboardSummary = {
 let dashboardSnapshotRowsCache: AnyRecord[] | null = null;
 let dashboardSnapshotRowsPromise: Promise<AnyRecord[]> | null = null;
 
+let dashboardReleaseRecordsPromise: ReturnType<typeof loadBrianReleaseRecords> | null = null;
+
+function loadDashboardReleaseRecordsOnce(): ReturnType<typeof loadBrianReleaseRecords> {
+  if (!dashboardReleaseRecordsPromise) {
+    dashboardReleaseRecordsPromise = loadBrianReleaseRecords().catch((error) => {
+      dashboardReleaseRecordsPromise = null;
+      throw error;
+    });
+  }
+
+  return dashboardReleaseRecordsPromise;
+}
+
+const APP_STARTUP_DATA_READY_EVENT = "naiadd:startup-data-ready";
+
 async function readDashboardSnapshotRowsOnce(): Promise<AnyRecord[]> {
   if (dashboardSnapshotRowsCache) {
     return dashboardSnapshotRowsCache;
@@ -1045,7 +1060,7 @@ export default function HomeDashboard({ profile }: HomeDashboardProps) {
 
     async function loadReleaseMapPoints() {
       try {
-        const records = await loadBrianReleaseRecords();
+        const records = await loadDashboardReleaseRecordsOnce();
         if (cancelled) return;
 
         const grouped = new Map<string, ReleaseMapPoint>();
@@ -1279,6 +1294,17 @@ export default function HomeDashboard({ profile }: HomeDashboardProps) {
   }
 
   const isSnapshotLoading = snapshotState === "loading";
+
+  useEffect(() => {
+    if (isSnapshotLoading || isReleaseSummaryLoading) return;
+
+    const startupWindow = window as Window & {
+      __NAIADD_APP_DATA_READY__?: boolean;
+    };
+
+    startupWindow.__NAIADD_APP_DATA_READY__ = true;
+    window.dispatchEvent(new CustomEvent(APP_STARTUP_DATA_READY_EVENT));
+  }, [isReleaseSummaryLoading, isSnapshotLoading]);
 
 
   return (
