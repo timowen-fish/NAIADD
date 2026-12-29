@@ -63,8 +63,21 @@ const SNAPSHOT_COLUMNS = [
   "SpecimenID",
 ];
 
-let cachedStaticRecords: DistributionRecord[] | null = null;
-let cachedSpeciesReference: Map<string, DistributionSpecies> | null = null;
+let manifestRequest: Promise<DistributionManifest> | null = null;
+const datasetRequests = new Map<DatasetManifestEntry, Promise<DistributionRecord[]>>();
+let speciesRequest: Promise<Map<string, DistributionSpecies>> | null = null;
+
+function loadManifest(): Promise<DistributionManifest> {
+  if (!manifestRequest) {
+    manifestRequest = fetchJson<DistributionManifest>(MANIFEST_URL, "no-cache")
+      .then(manifest => {
+        if (!Array.isArray(manifest?.datasets) || !manifest.datasets.length)
+          throw new Error(`${MANIFEST_URL} is missing its datasets list.`);
+        return manifest;
+      }).catch(error => { manifestRequest = null; throw error; });
+  }
+  return manifestRequest;
+}
 
 function text(value: unknown): string {
   if (value === null || value === undefined) return "";
@@ -342,53 +355,52 @@ async function fetchJsonRows(
   );
 }
 
-async function loadStaticRecords(): Promise<DistributionRecord[]> {
-  if (cachedStaticRecords) return cachedStaticRecords;
-
-  const manifest = await fetchJson<DistributionManifest>(
-    `${MANIFEST_URL}?t=${Date.now()}`,
-    "no-store",
-  );
-
-  if (!manifest || !Array.isArray(manifest.datasets)) {
-    throw new Error(`${MANIFEST_URL} is missing its datasets list.`);
-  }
-
-  const loaded: DistributionRecord[] = [];
-
-  for (const dataset of manifest.datasets) {
+function loadStaticDataset(dataset: DatasetManifestEntry): Promise<DistributionRecord[]> {
+  const existing = datasetRequests.get(dataset);
+  if (existing) return existing;
+  const request = (async () => {
+    const loaded: DistributionRecord[] = [];
     let sourceRow = 0;
-
-    const files = Array.isArray(dataset.files)
-      ? dataset.files
-      : typeof dataset.files === "string" && dataset.files.trim()
-        ? [dataset.files]
-        : [];
-
-    for (const relativePath of files) {
-      const rows = await fetchJsonRows(
-        `${DISTRIBUTION_BASE}/observations/${relativePath}?v=${manifest.version}`,
-        "reload",
-      );
-
+    const files = Array.isArray(dataset.files) ? dataset.files : [dataset.files];
+    if (!files.length || files.some(path => typeof path !== "string" ||
+        /[\\:%?#]/.test(path) || path.split("/").some(part => !part || part === "." || part === "..")))
+      throw new Error(`Invalid distribution partition for ${dataset.dataset}.`);
+    for (const path of files) {
+      // Exact URLs work with both the helper and the PWA precache.
+      const rows = await fetchJsonRows(`${DISTRIBUTION_BASE}/observations/${path}`, "no-cache");
       for (const row of rows) {
-        sourceRow += 1;
         const normalized = normalizeRecord(
-          {
-            ...row,
-            Dataset: row.Dataset || dataset.dataset,
-          },
-          dataset.sourceFile,
-          sourceRow,
+          { ...row, Dataset: row.Dataset || dataset.dataset }, dataset.sourceFile, ++sourceRow,
         );
-
         if (normalized) loaded.push(normalized);
       }
     }
-  }
+    return loaded;
+  })().catch(error => { datasetRequests.delete(dataset); throw error; });
+  datasetRequests.set(dataset, request);
+  return request;
+}
 
-  cachedStaticRecords = loaded;
-  return cachedStaticRecords;
+async function loadStaticRecords(): Promise<DistributionRecord[]> {
+  const manifest = await loadManifest();
+  const loaded: DistributionRecord[] = [];
+  // Keep the large partitions sequential to bound peak memory.
+  for (const dataset of manifest.datasets) {
+    for (const record of await loadStaticDataset(dataset)) loaded.push(record);
+  }
+  return loaded;
+}
+
+async function loadStaticReleaseRecords(): Promise<DistributionRecord[]> {
+  const manifest = await loadManifest();
+  const releases = manifest.datasets.filter(entry =>
+    datasetGroup(entry.dataset, entry.sourceFile) === "Brian Release Database");
+  if (!releases.length) throw new Error("Mussel release dataset is missing from the distribution manifest.");
+  const loaded: DistributionRecord[] = [];
+  for (const entry of releases) {
+    for (const record of await loadStaticDataset(entry)) loaded.push(record);
+  }
+  return loaded;
 }
 
 async function loadSnapshotRecords(): Promise<DistributionRecord[]> {
@@ -408,15 +420,15 @@ async function loadSnapshotRecords(): Promise<DistributionRecord[]> {
     .filter((record): record is DistributionRecord => record !== null);
 }
 
-async function loadSpeciesReference(): Promise<
-  Map<string, DistributionSpecies>
-> {
-  if (cachedSpeciesReference) return cachedSpeciesReference;
+function loadSpeciesReference(): Promise<Map<string, DistributionSpecies>> {
+  if (!speciesRequest) {
+    speciesRequest = readSpeciesReference().catch(error => { speciesRequest = null; throw error; });
+  }
+  return speciesRequest;
+}
 
-  const lookupRows = await fetchJsonRows(
-    `${SPECIES_URL}?t=${Date.now()}`,
-    "no-store",
-  );
+async function readSpeciesReference(): Promise<Map<string, DistributionSpecies>> {
+  const lookupRows = await fetchJsonRows(SPECIES_URL, "no-cache");
   const reference = new Map<string, DistributionSpecies>();
 
   for (const row of lookupRows) {
@@ -446,14 +458,13 @@ async function loadSpeciesReference(): Promise<
     });
   }
 
-  cachedSpeciesReference = reference;
   return reference;
 }
 
 
 export async function loadBrianReleaseRecords(): Promise<DistributionRecord[]> {
   const [historical, speciesReference] = await Promise.all([
-    loadStaticRecords(),
+    loadStaticReleaseRecords(),
     loadSpeciesReference(),
   ]);
 

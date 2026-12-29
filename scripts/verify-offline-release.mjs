@@ -1,0 +1,12 @@
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { verifyOfflineApp, MANIFEST_NAME } from "./offline-release-model.mjs";
+const dist=fileURLToPath(new URL("../dist/",import.meta.url));
+const bundle=fileURLToPath(new URL("../offline-helper/naiadd-app/",import.meta.url));
+const manifest=JSON.parse(await readFile(join(dist,MANIFEST_NAME),"utf8"));
+const bundled=JSON.parse(await readFile(join(bundle,MANIFEST_NAME),"utf8"));
+if (JSON.stringify(manifest)!==JSON.stringify(bundled))throw new Error("Built frontend and embedded helper manifest do not match.");
+await verifyOfflineApp(dist,manifest);
+const result=await verifyOfflineApp(bundle,bundled,{exact:true});
+console.log(`Offline installer resources verified: ${manifest.version}; ${result.files} files; ${(result.bytes/1048576).toFixed(1)} MiB.`);

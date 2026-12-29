@@ -1,6 +1,6 @@
 [package]
 name = "naiadd-offline-helper"
-version = "1.0.0"
+version = "1.0.1"
 description = "NAIADD workstation offline storage helper"
 authors = ["NAIADD"]
 edition = "2021"

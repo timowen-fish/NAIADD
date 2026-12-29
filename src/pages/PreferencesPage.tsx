@@ -11,45 +11,31 @@ import {
 } from "../theme/themes";
 import "./PreferencesPage.css";
 
-const OFFLINE_HELPER_STATUS_URL = "http://127.0.0.1:43128/status";
-const OFFLINE_HELPER_UPDATE_APP_URL = "http://127.0.0.1:43128/update-app";
-const PRODUCTION_APP_MANIFEST_URL = "/offline-app-manifest.json";
+import {
+  OFFLINE_HELPER_EXPECTED_VERSION, compareVersions, workstationProtectionReady,
+  confirmedApplicationUpdate, type OfflineHelperStatus,
+} from "../services/offlineHelperRelease";
+
+const HELPER_BASE = "http://127.0.0.1:43128";
+const OFFLINE_HELPER_STATUS_URL = `${HELPER_BASE}/status`;
+const OFFLINE_HELPER_UPDATE_APP_URL = `${HELPER_BASE}/update-app`;
 const OFFLINE_HELPER_DOWNLOAD_URL =
-  "/downloads/NAIADD-Offline-Helper-1.0.0-x64-setup.exe";
-const OFFLINE_HELPER_EXPECTED_VERSION = "1.0.0";
+  `https://naiadd.vercel.app/downloads/NAIADD-Offline-Helper-${OFFLINE_HELPER_EXPECTED_VERSION}-x64-setup.exe`;
 
-type OfflineHelperStatus = {
-  ok?: boolean;
-  version?: string;
-  workspacePath?: string;
-  workspaceWritable?: boolean;
-  snapshotExists?: boolean;
-  offlineAppExists?: boolean;
-  offlineAppVersion?: string;
-  appUpdateInProgress?: boolean;
-};
-
-type ProductionAppManifest = {
-  version?: string;
-};
-
+type ProductionAppInfo = { version?: string; compatible?: boolean; reason?: string | null; error?: string };
 type HelperState =
   | { state: "checking" }
   | { state: "connected"; status: OfflineHelperStatus }
   | { state: "not-installed" };
 
-
-function compareVersions(left: string, right: string): number {
-  const a = left.split(".").map((part) => Number.parseInt(part, 10) || 0);
-  const b = right.split(".").map((part) => Number.parseInt(part, 10) || 0);
-  const length = Math.max(a.length, b.length);
-
-  for (let index = 0; index < length; index += 1) {
-    const difference = (a[index] ?? 0) - (b[index] ?? 0);
-    if (difference !== 0) return difference;
-  }
-
-  return 0;
+async function readHelperStatus(): Promise<OfflineHelperStatus> {
+  const response = await fetch(OFFLINE_HELPER_STATUS_URL, {
+    cache: "no-store", signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) throw new Error("Offline Helper could not be reached.");
+  const status = await response.json() as OfflineHelperStatus;
+  if (status.ok !== true) throw new Error("Offline Helper returned an invalid status.");
+  return status;
 }
 
 function isDesktopDevice(): boolean {
@@ -74,6 +60,7 @@ export default function PreferencesPage() {
     state: "checking",
   });
   const [productionAppVersion, setProductionAppVersion] = useState<string | null>(null);
+  const [productionCompatible, setProductionCompatible] = useState<boolean | null>(null);
   const [applicationChecking, setApplicationChecking] = useState(false);
   const [applicationUpdating, setApplicationUpdating] = useState(false);
   const [applicationMessage, setApplicationMessage] = useState("");
@@ -92,8 +79,6 @@ export default function PreferencesPage() {
     let cancelled = false;
 
     async function checkHelper() {
-      setHelperState({ state: "checking" });
-
       const controller = new AbortController();
       const timeout = window.setTimeout(() => controller.abort(), 1500);
 
@@ -144,40 +129,24 @@ export default function PreferencesPage() {
     setApplicationChecking(true);
     setApplicationError("");
 
+    setProductionAppVersion(null);
+    setProductionCompatible(null);
     try {
-      const [helperResponse, manifestResponse] = await Promise.all([
-        fetch(OFFLINE_HELPER_STATUS_URL, { cache: "no-store" }),
-        fetch(`${PRODUCTION_APP_MANIFEST_URL}?t=${Date.now()}`, {
-          cache: "no-store",
-        }),
-      ]);
-
-      if (!helperResponse.ok) {
-        throw new Error("Offline Helper could not be reached.");
-      }
-
-      if (!manifestResponse.ok) {
-        throw new Error("Production application manifest could not be reached.");
-      }
-
-      const helperStatus = (await helperResponse.json()) as OfflineHelperStatus;
-      const productionManifest =
-        (await manifestResponse.json()) as ProductionAppManifest;
-
-      if (helperStatus.ok !== true) {
-        throw new Error("Offline Helper returned an invalid status.");
-      }
-
-      if (!productionManifest.version) {
-        throw new Error("Production application version is unavailable.");
-      }
-
-      setHelperState({
-        state: "connected",
-        status: helperStatus,
+      const helperStatus = await readHelperStatus();
+      setHelperState({ state: "connected", status: helperStatus });
+      if (compareVersions(helperStatus.version ?? "", OFFLINE_HELPER_EXPECTED_VERSION) < 0)
+        throw new Error("Upgrade the Offline Helper before checking or updating the workstation application.");
+      // The same-origin manifest is the LOCAL copy when hosted by the helper.
+      // Ask the helper to check the actual production server instead.
+      const response = await fetch(`${HELPER_BASE}/production-app-info`, {
+        cache: "no-store", signal: AbortSignal.timeout(16000),
       });
-      setProductionAppVersion(productionManifest.version);
-      setApplicationMessage("");
+      const info = await response.json() as ProductionAppInfo;
+      if (!response.ok || !info.version || typeof info.compatible !== "boolean")
+        throw new Error(info.error || "Production application version could not be verified.");
+      setProductionAppVersion(info.version);
+      setProductionCompatible(info.compatible);
+      if (!info.compatible) setApplicationError(info.reason || "Production application is not compatible with this workstation.");
     } catch (error) {
       setApplicationError(
         error instanceof Error
@@ -190,7 +159,7 @@ export default function PreferencesPage() {
   }
 
   async function forceUpdateLocalApplication(): Promise<void> {
-    if (!helperConnected) return;
+    if (!helperConnected || !helperCurrent) return;
 
     setApplicationUpdating(true);
     setApplicationError("");
@@ -199,7 +168,7 @@ export default function PreferencesPage() {
     try {
       const response = await fetch(OFFLINE_HELPER_UPDATE_APP_URL, {
         method: "POST",
-        cache: "no-store",
+        cache: "no-store", signal: AbortSignal.timeout(8000),
       });
 
       if (!response.ok) {
@@ -207,34 +176,20 @@ export default function PreferencesPage() {
       }
 
       const startedAt = Date.now();
-      const timeoutMs = 120000;
-
+      const timeoutMs = 15 * 60_000;
       while (Date.now() - startedAt < timeoutMs) {
-        await new Promise((resolve) => window.setTimeout(resolve, 1000));
-
-        const statusResponse = await fetch(OFFLINE_HELPER_STATUS_URL, {
-          cache: "no-store",
-        });
-
-        if (!statusResponse.ok) continue;
-
-        const status = (await statusResponse.json()) as OfflineHelperStatus;
-
-        setHelperState({
-          state: "connected",
-          status,
-        });
-
-        if (!status.appUpdateInProgress) {
+        await new Promise(resolve => window.setTimeout(resolve, 2000));
+        let status: OfflineHelperStatus;
+        try { status = await readHelperStatus(); } catch { continue; }
+        setHelperState({ state: "connected", status });
+        if (status.appUpdateInProgress === false) {
+          const message = confirmedApplicationUpdate(status);
           await checkApplicationStatus();
-          setApplicationMessage("Local NAIADD application update completed.");
+          setApplicationMessage(message);
           return;
         }
       }
-
-      throw new Error(
-        "The local application update did not finish within two minutes.",
-      );
+      throw new Error("The updater has not reported completion within 15 minutes. Check its status again; do not interrupt a running update.");
     } catch (error) {
       setApplicationMessage("");
       setApplicationError(
@@ -273,6 +228,7 @@ export default function PreferencesPage() {
       : null;
   const helperCurrent =
     helperVersionComparison !== null && helperVersionComparison >= 0;
+  const protectionReady = helperState.state === "connected" && workstationProtectionReady(helperState.status);
   const helperUpdateAvailable =
     helperVersionComparison !== null && helperVersionComparison < 0;
   const localAppVersion =
@@ -281,7 +237,8 @@ export default function PreferencesPage() {
       : null;
   const localApplicationCurrent =
     Boolean(
-      localAppVersion &&
+      productionCompatible === true &&
+        localAppVersion &&
         productionAppVersion &&
         localAppVersion === productionAppVersion,
     );
@@ -327,8 +284,9 @@ export default function PreferencesPage() {
           <div className="offline-helper-card">
             <div className="offline-helper-copy">
               <h3>
-                {helperConnected
-                  ? "Offline workstation protection is active"
+                {protectionReady
+                  ? "Offline workstation protection is ready"
+                  : helperConnected ? "Workstation protection needs attention"
                   : "Protect this workstation from browser data loss"}
               </h3>
 
@@ -368,7 +326,7 @@ export default function PreferencesPage() {
             </div>
 
             <div className="offline-helper-actions">
-              {helperConnected && helperCurrent ? (
+              {protectionReady ? (
                 <div className="offline-helper-ready">
                   <span aria-hidden="true">✓</span>
                   Helper Connected
@@ -376,8 +334,10 @@ export default function PreferencesPage() {
               ) : helperUpdateAvailable ? (
                 <div className="offline-helper-update">
                   Version {helperVersion} detected. Version{" "}
-                  {OFFLINE_HELPER_EXPECTED_VERSION} is available.
+                  {OFFLINE_HELPER_EXPECTED_VERSION} is required for full modernization protection.
                 </div>
+              ) : helperConnected ? (
+                <div className="offline-helper-update">Helper connected, but the workspace or required protection capabilities are not ready.</div>
               ) : null}
 
               <a
@@ -424,7 +384,9 @@ export default function PreferencesPage() {
                   ? "Checking..."
                   : localApplicationCurrent
                     ? "Up to Date"
-                    : productionAppVersion
+                    : productionCompatible === false
+                      ? "Incompatible Production"
+                      : productionAppVersion
                       ? "Update Available"
                       : "Not Checked"}
             </span>
@@ -489,7 +451,7 @@ export default function PreferencesPage() {
               <button
                 type="button"
                 className="application-status-primary"
-                disabled={!helperConnected || applicationUpdating}
+                disabled={!helperConnected || !helperCurrent || applicationUpdating || applicationChecking || productionCompatible === false}
                 onClick={() => void forceUpdateLocalApplication()}
               >
                 {applicationUpdating

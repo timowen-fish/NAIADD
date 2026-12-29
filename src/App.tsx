@@ -154,7 +154,7 @@ export default function App() {
       if (!navigator.onLine) return;
 
       const now = Date.now();
-      if (now - lastRequestedAt < 5000) return;
+      if (now - lastRequestedAt < 300_000) return;
 
       lastRequestedAt = now;
       void requestImmediateOfflineAppSync();
@@ -163,7 +163,7 @@ export default function App() {
     requestSync();
     window.addEventListener("online", requestSync);
     window.addEventListener("focus", requestSync);
-    const interval = window.setInterval(requestSync, 60_000);
+    const interval = window.setInterval(requestSync, 300_000);
 
     return () => {
       window.removeEventListener("online", requestSync);

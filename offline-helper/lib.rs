@@ -17,7 +17,9 @@ use std::{
 };
 use tauri::Manager;
 
-const HELPER_VERSION: &str = "1.0.0";
+const HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_COMPATIBILITY_EPOCH: u32 = 1;
+const PRODUCTION_APP_INFO_PATH: &str = "/production-app-info";
 const API_ADDRESS: &str = "127.0.0.1:43128";
 const WORKSPACE_PATH: &str = r"C:\TSE\NAIADD";
 
@@ -71,6 +73,9 @@ struct HelperStatus {
     workspace_writable: bool,
     snapshot_exists: bool,
     production_bundle_version: u8,
+    survey_archive_version: u8,
+    submission_delivery_version: u8,
+    offline_app_compatibility_epoch: Option<u32>,
     offline_app_exists: bool,
     offline_app_url: String,
     offline_app_version: Option<String>,
@@ -86,6 +91,10 @@ struct OfflineAppManifest {
     format: String,
     version: String,
     built_at: String,
+    #[serde(default)]
+    compatibility_epoch: u32,
+    #[serde(default)]
+    minimum_helper_version: String,
     files: Vec<OfflineAppFile>,
 }
 
@@ -273,7 +282,8 @@ fn ensure_background_helper_running() {
         return;
     }
 
-    for _ in 0..30 {
+    // First launch verifies and stages the full offline geography/distribution bundle.
+    for _ in 0..600 {
         if let Some(status) = probe_running_helper() {
             if status.version == HELPER_VERSION {
                 return;
@@ -543,80 +553,51 @@ fn ensure_workspace() -> (bool, bool) {
     (path.exists(), writable)
 }
 
-fn copy_dir_recursive(source: &Path, target: &Path) -> std::io::Result<()> {
-    if !source.exists() {
-        return Ok(());
-    }
-
-    fs::create_dir_all(target)?;
-
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let source_path = entry.path();
-        let target_path = target.join(entry.file_name());
-
-        if source_path.is_dir() {
-            copy_dir_recursive(&source_path, &target_path)?;
-        } else {
-            if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent)?;
+fn recover_interrupted_app_swap() -> std::io::Result<()> {
+    let destination = app_path();
+    if !destination.exists() {
+        for name in ["app.previous", "app.old"] {
+            let previous = workspace_path().join(name);
+            if previous.join("index.html").is_file() {
+                fs::rename(previous, &destination)?;
+                break;
             }
-
-            fs::copy(&source_path, &target_path)?;
         }
     }
-
     Ok(())
 }
 
+// Never replace a working installed app during the build, or downgrade a
+// newer remote-installed app on ordinary helper restart.
 fn install_bundled_offline_app(resource_dir: &Path) -> std::io::Result<()> {
-    let destination = app_path();
+    recover_interrupted_app_swap()?;
     let bundled = resource_dir.join("naiadd-app");
-
-    if destination.join("index.html").is_file() {
-        let local_manifest = read_local_app_manifest();
-
-        let bundled_manifest = fs::read(bundled.join(APP_MANIFEST_FILENAME))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<OfflineAppManifest>(&bytes).ok());
-
-        if let (Some(local), Some(bundled_info)) = (&local_manifest, &bundled_manifest) {
-            if local.version == bundled_info.version {
-                return Ok(());
-            }
+    let bundled_manifest: OfflineAppManifest = serde_json::from_slice(&fs::read(bundled.join(APP_MANIFEST_FILENAME))?)
+        .map_err(|error| invalid_archive(&format!("Bundled app manifest invalid: {error}")))?;
+    validate_release_manifest(&bundled_manifest).map_err(|e| invalid_archive(&e))?;
+    if let Some(local) = read_local_app_manifest() {
+        if local_app_matches_manifest(&local).unwrap_or(false) &&
+           (local.version == bundled_manifest.version || manifest_is_older(&bundled_manifest, &local)) {
+            return Ok(());
         }
     }
-
-    if !bundled.join("index.html").is_file() {
-        eprintln!(
-            "Bundled NAIADD app was not found at {}",
-            bundled.display()
-        );
-        return Ok(());
+    if !app_matches_manifest(&bundled, &bundled_manifest).map_err(|e| invalid_archive(&e))? {
+        return Err(invalid_archive("Bundled offline application failed checksum verification."));
     }
-
-    let staging = workspace_path().join("app.new");
-    let old = workspace_path().join("app.old");
-
-    let _ = fs::remove_dir_all(&staging);
-    let _ = fs::remove_dir_all(&old);
-
-    copy_dir_recursive(&bundled, &staging)?;
-
-    if destination.exists() {
-        fs::rename(&destination, &old)?;
+    let staging=workspace_path().join("app.new");
+    let _=fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+    for entry in &bundled_manifest.files {
+        let relative=safe_manifest_relative_path(&entry.path).ok_or_else(||invalid_archive("Invalid bundled app path"))?;
+        let dest=staging.join(&relative);
+        if let Some(parent)=dest.parent(){fs::create_dir_all(parent)?;}
+        fs::copy(bundled.join(relative),dest)?;
     }
-
-    if let Err(error) = fs::rename(&staging, &destination) {
-        if old.exists() && !destination.exists() {
-            let _ = fs::rename(&old, &destination);
-        }
-        return Err(error);
+    fs::copy(bundled.join(APP_MANIFEST_FILENAME),staging.join(APP_MANIFEST_FILENAME))?;
+    if !app_matches_manifest(&staging,&bundled_manifest).map_err(|e|invalid_archive(&e))? {
+        return Err(invalid_archive("Staged bundled application failed checksum verification."));
     }
-
-    let _ = fs::remove_dir_all(old);
-
-    Ok(())
+    swap_verified_application(&staging, &bundled_manifest).map_err(|e| invalid_archive(&e))
 }
 
 fn read_local_app_manifest() -> Option<OfflineAppManifest> {
@@ -625,28 +606,56 @@ fn read_local_app_manifest() -> Option<OfflineAppManifest> {
 }
 
 fn safe_manifest_relative_path(value: &str) -> Option<PathBuf> {
-    if value.trim().is_empty() {
+    if value.is_empty() || value.chars().any(|c| c.is_control() || matches!(c, '\\' | ':' | '%' | '?' | '#' | '*' | '<' | '>' | '|' | '"')) ||
+        value.split('/').any(|part| {
+            let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+            part.is_empty() || part == "." || part == ".." || part.ends_with('.') || part.ends_with(' ') ||
+            matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"COM1"|"COM2"|"COM3"|"COM4"|"COM5"|"COM6"|"COM7"|"COM8"|"COM9"|"LPT1"|"LPT2"|"LPT3"|"LPT4"|"LPT5"|"LPT6"|"LPT7"|"LPT8"|"LPT9")
+        }) {
         return None;
     }
-
-    let path = Path::new(value);
-
-    if path.is_absolute() {
+    let path=Path::new(value);
+    if path.components().any(|component| !matches!(component,Component::Normal(_))) {
         return None;
     }
-
-    if path.components().any(|component| {
-        matches!(
-            component,
-            Component::ParentDir
-                | Component::RootDir
-                | Component::Prefix(_)
-        )
-    }) {
-        return None;
-    }
-
     Some(path.to_path_buf())
+}
+
+fn version_parts(value: &str) -> Option<[u32;3]> {
+    let parts: Vec<u32> = value.split('.').map(str::parse::<u32>).collect::<Result<_,_>>().ok()?;
+    parts.try_into().ok()
+}
+
+fn manifest_is_older(incoming: &OfflineAppManifest, installed: &OfflineAppManifest) -> bool {
+    incoming.compatibility_epoch < installed.compatibility_epoch ||
+       (incoming.compatibility_epoch == installed.compatibility_epoch && incoming.built_at < installed.built_at)
+}
+
+fn validate_release_manifest(manifest: &OfflineAppManifest) -> Result<(), String> {
+    if manifest.format != "NAIADD_OFFLINE_APP_MANIFEST_V1" || manifest.version.is_empty() ||
+       manifest.compatibility_epoch < APP_COMPATIBILITY_EPOCH || manifest.files.is_empty() {
+        return Err("Production app predates this modernization or has an invalid manifest; the working app was retained.".into());
+    }
+    let required=version_parts(&manifest.minimum_helper_version).ok_or("Invalid minimum helper version.")?;
+    if required>version_parts(HELPER_VERSION).ok_or("Invalid installed helper version.")? {
+        return Err("This production application requires a newer Offline Helper.".into());
+    }
+    let mut names=std::collections::HashSet::new();
+    for file in &manifest.files {
+        if safe_manifest_relative_path(&file.path).is_none() || file.path.to_ascii_lowercase().starts_with("downloads/") ||
+           file.path.eq_ignore_ascii_case(APP_MANIFEST_FILENAME) || !names.insert(file.path.to_ascii_lowercase()) ||
+           file.sha256.len()!=64 || !file.sha256.bytes().all(|c|c.is_ascii_hexdigit()) {
+            return Err(format!("Invalid or duplicate offline application path: {}",file.path));
+        }
+    }
+    for path in ["index.html","data/data_entry_lists.json","data/species_list.json",
+        "data/distributions/observations/manifest.json","data/distributions/lookups/species-reference.json",
+        "spatial/counties.geojson","spatial/states.geojson","spatial/huc06.geojson","spatial/huc08.geojson",
+        "spatial/physiographic_provinces.geojson","spatial/distributions/huc10.geojson","spatial/distributions/huc12.geojson",
+        "spatial/distributions/te-waters.geojson"] {
+        if !names.contains(path) {return Err(format!("Required offline resource missing: {path}"));}
+    }
+    Ok(())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -664,41 +673,45 @@ fn production_file_url(relative_path: &str) -> Result<reqwest::Url, String> {
 }
 
 
-fn local_app_matches_manifest(
-    manifest: &OfflineAppManifest,
-) -> Result<bool, String> {
-    if manifest.files.is_empty() {
-        return Ok(false);
+fn app_file_matches(root: &Path,file: &OfflineAppFile) -> bool {
+    let Some(relative)=safe_manifest_relative_path(&file.path) else {return false;};
+    let path=root.join(relative);
+    let Ok(metadata)=fs::symlink_metadata(&path) else {return false;};
+    if !metadata.is_file() || metadata.len()!=file.size || metadata.file_type().is_symlink(){return false;}
+    fs::read(path).map(|bytes|sha256_hex(&bytes)==file.sha256.to_lowercase()).unwrap_or(false)
+}
+fn app_matches_manifest(root: &Path,manifest: &OfflineAppManifest) -> Result<bool,String> {
+    if manifest.format!="NAIADD_OFFLINE_APP_MANIFEST_V1" || manifest.files.is_empty() || !root.join("index.html").is_file(){return Ok(false);}
+    Ok(manifest.files.iter().all(|file|app_file_matches(root,file)))
+}
+fn local_app_matches_manifest(manifest: &OfflineAppManifest) -> Result<bool,String> {
+    app_matches_manifest(&app_path(),manifest)
+}
+
+fn swap_verified_application(staging: &Path,manifest: &OfflineAppManifest) -> Result<(),String> {
+    let destination=app_path();
+    let previous=workspace_path().join("app.previous");
+    recover_interrupted_app_swap().map_err(|e|e.to_string())?;
+    if previous.exists(){fs::remove_dir_all(&previous).map_err(|e|e.to_string())?;}
+    if destination.exists(){fs::rename(&destination,&previous).map_err(|e|e.to_string())?;}
+    if let Err(error)=fs::rename(staging,&destination){
+        if previous.exists()&&!destination.exists(){let _=fs::rename(&previous,&destination);}
+        return Err(error.to_string());
     }
-
-    for file in &manifest.files {
-        let relative_path = match safe_manifest_relative_path(&file.path) {
-            Some(path) => path,
-            None => return Ok(false),
-        };
-
-        let local_path = app_path().join(relative_path);
-
-        let metadata = match fs::metadata(&local_path) {
-            Ok(metadata) => metadata,
-            Err(_) => return Ok(false),
-        };
-
-        if !metadata.is_file() || metadata.len() != file.size {
-            return Ok(false);
-        }
-
-        let bytes = match fs::read(&local_path) {
-            Ok(bytes) => bytes,
-            Err(_) => return Ok(false),
-        };
-
-        if sha256_hex(&bytes) != file.sha256.to_lowercase() {
-            return Ok(false);
-        }
+    if !local_app_matches_manifest(manifest).unwrap_or(false) {
+        let _=fs::remove_dir_all(&destination);
+        if previous.exists(){fs::rename(&previous,&destination).map_err(|e|format!("Final validation failed and restoration requires attention: {e}"))?;}
+        return Err("Offline application failed final validation; previous working copy retained.".into());
     }
+    let _=fs::remove_dir_all(previous);
+    Ok(())
+}
 
-    Ok(true)
+fn fetch_remote_app_manifest(client: &Client) -> Result<OfflineAppManifest,String> {
+    let url=format!("{}?naiadd_helper_version={}&ts={}",REMOTE_APP_MANIFEST_URL,HELPER_VERSION,current_unix_millis());
+    client.get(url).header("Cache-Control","no-cache, no-store, max-age=0")
+        .header("Pragma","no-cache").send().and_then(|r|r.error_for_status())
+        .map_err(|e|e.to_string())?.json::<OfflineAppManifest>().map_err(|e|e.to_string())
 }
 
 fn update_offline_app_from_production() -> Result<bool, String> {
@@ -709,64 +722,33 @@ fn update_offline_app_from_production() -> Result<bool, String> {
         .build()
         .map_err(|error| error.to_string())?;
 
-    let manifest_url = format!(
-        "{}?naiadd_helper_version={}&ts={}",
-        REMOTE_APP_MANIFEST_URL,
-        HELPER_VERSION,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis())
-            .unwrap_or_default(),
-    );
-
-    let remote_manifest = client
-        .get(manifest_url)
-        .header("Cache-Control", "no-cache, no-store, max-age=0")
-        .header("Pragma", "no-cache")
-        .send()
-        .and_then(|response| response.error_for_status())
-        .map_err(|error| error.to_string())?
-        .json::<OfflineAppManifest>()
-        .map_err(|error| error.to_string())?;
-
-    if remote_manifest.format != "NAIADD_OFFLINE_APP_MANIFEST_V1" {
-        return Err("Unsupported NAIADD offline application manifest.".to_string());
-    }
-
-    if remote_manifest.files.is_empty() {
-        return Err("Production NAIADD application manifest contains no files.".to_string());
-    }
-
-    if let Some(local_manifest) = read_local_app_manifest() {
-        if local_manifest.version == remote_manifest.version {
-            match local_app_matches_manifest(&remote_manifest) {
-                Ok(true) => {
-                    return Ok(false);
-                }
-                Ok(false) => {
-                    eprintln!(
-                        "NAIADD offline app manifest is current, but local files are stale or incomplete. Repairing installation."
-                    );
-                }
-                Err(error) => {
-                    eprintln!(
-                        "Unable to verify current NAIADD offline app files: {error}. Repairing installation."
-                    );
-                }
-            }
+    let remote_manifest=fetch_remote_app_manifest(&client)?;
+    validate_release_manifest(&remote_manifest)?;
+    if let Some(local_manifest)=read_local_app_manifest(){
+        if manifest_is_older(&remote_manifest,&local_manifest) {
+            return Err("Production manifest is older than the installed candidate; the working offline app was retained.".into());
+        }
+        if local_manifest.version==remote_manifest.version && local_app_matches_manifest(&remote_manifest)? {
+            return Ok(false);
         }
     }
-
     let staging = workspace_path().join("app.update");
     let destination = app_path();
-    let previous = workspace_path().join("app.previous");
-
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
 
     for file in &remote_manifest.files {
         let relative_path = safe_manifest_relative_path(&file.path)
             .ok_or_else(|| format!("Unsafe application path: {}", file.path))?;
+
+        let output_path=staging.join(&relative_path);
+        if let Some(parent)=output_path.parent(){fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
+        // Static distribution and geography files are large; reuse verified
+        // unchanged files rather than downloading them on every frontend update.
+        if app_file_matches(&destination,file) {
+            fs::copy(destination.join(&relative_path),&output_path).map_err(|e|e.to_string())?;
+            continue;
+        }
 
         let url = production_file_url(&file.path)?;
 
@@ -795,12 +777,6 @@ fn update_offline_app_from_production() -> Result<bool, String> {
                 "Downloaded file checksum did not match for {}.",
                 file.path
             ));
-        }
-
-        let output_path = staging.join(relative_path);
-
-        if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
 
         fs::write(output_path, &bytes).map_err(|error| error.to_string())?;
@@ -851,55 +827,9 @@ fn update_offline_app_from_production() -> Result<bool, String> {
     fs::write(staging.join(APP_MANIFEST_FILENAME), manifest_bytes)
         .map_err(|error| error.to_string())?;
 
-    let _ = fs::remove_dir_all(&previous);
-
-    if destination.exists() {
-        fs::rename(&destination, &previous).map_err(|error| error.to_string())?;
-    }
-
-    if let Err(error) = fs::rename(&staging, &destination) {
-        if previous.exists() && !destination.exists() {
-            let _ = fs::rename(&previous, &destination);
-        }
-
-        return Err(error.to_string());
-    }
-
-    match local_app_matches_manifest(&remote_manifest) {
-        Ok(true) => {
-            let _ = fs::remove_dir_all(previous);
-
-            println!(
-                "Updated offline NAIADD application to production version {}.",
-                remote_manifest.version
-            );
-
-            Ok(true)
-        }
-        Ok(false) => {
-            let _ = fs::remove_dir_all(&destination);
-
-            if previous.exists() {
-                let _ = fs::rename(&previous, &destination);
-            }
-
-            Err(
-                "Updated NAIADD application failed final integrity verification; previous version restored."
-                    .to_string(),
-            )
-        }
-        Err(error) => {
-            let _ = fs::remove_dir_all(&destination);
-
-            if previous.exists() {
-                let _ = fs::rename(&previous, &destination);
-            }
-
-            Err(format!(
-                "Unable to verify updated NAIADD application: {error}. Previous version restored."
-            ))
-        }
-    }
+    swap_verified_application(&staging,&remote_manifest)?;
+    println!("Updated offline NAIADD application to production version {}.",remote_manifest.version);
+    Ok(true)
 }
 
 
@@ -956,6 +886,9 @@ fn status() -> HelperStatus {
         workspace_writable,
         snapshot_exists: snapshot_path().is_file() || production_bundle_path().is_file(),
         production_bundle_version: 1,
+        survey_archive_version: 1,
+        submission_delivery_version: 1,
+        offline_app_compatibility_epoch: read_local_app_manifest().map(|m|m.compatibility_epoch),
         offline_app_exists: app_path().join("index.html").is_file(),
         offline_app_url: format!("http://{API_ADDRESS}/"),
         offline_app_version: read_local_app_manifest()
@@ -1091,12 +1024,13 @@ fn content_type_for(path: &Path) -> &'static str {
         "html" => "text/html; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
-        "json" | "webmanifest" => {
+        "json" | "geojson" | "webmanifest" => {
             "application/json; charset=utf-8"
         }
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "avif" => "image/avif",
+        "webp" => "image/webp",
         "svg" => "image/svg+xml",
         "ico" => "image/x-icon",
         "woff" => "font/woff",
@@ -1107,26 +1041,20 @@ fn content_type_for(path: &Path) -> &'static str {
     }
 }
 
-fn safe_app_file(url_path: &str) -> PathBuf {
-    let relative = url_path
-        .trim_start_matches('/')
-        .split('?')
-        .next()
-        .unwrap_or("");
-
-    if relative.is_empty() {
-        return app_path().join("index.html");
-    }
-
-    let candidate = app_path().join(relative);
-
-    if candidate.is_file() {
-        candidate
-    } else {
-        app_path().join("index.html")
-    }
+fn safe_app_file(url_path: &str) -> Option<PathBuf> {
+    let relative=url_path.split('?').next()?.trim_start_matches('/');
+    let root=app_path().canonicalize().ok()?;
+    let candidate=if relative.is_empty(){root.join("index.html")}else{
+        let rel=safe_manifest_relative_path(relative)?;
+        let path=root.join(&rel);
+        if path.is_file(){path}
+        else if rel.extension().is_none() && !relative.contains('/') {root.join("index.html")}
+        else{return None;}
+    };
+    let canonical=candidate.canonicalize().ok()?;
+    // A junction or traversal must never expose the adjacent survey archives.
+    if canonical.starts_with(&root) && canonical.is_file(){Some(canonical)}else{None}
 }
-
 
 fn naiadd_shield_url() -> String {
     let assets = app_path().join("assets");
@@ -1540,16 +1468,10 @@ fn serve_session_chooser(stream: TcpStream) {
 }
 
 fn serve_app(stream: TcpStream, url_path: &str) {
-    let file = safe_app_file(url_path);
-
-    if !file.is_file() {
-        write_json_response(
-            stream,
-            "HTTP/1.1 404 Not Found",
-            r#"{"ok":false,"error":"Offline NAIADD application is not installed."}"#,
-        );
+    let Some(file)=safe_app_file(url_path) else {
+        write_json_response(stream,"HTTP/1.1 404 Not Found",r#"{"ok":false,"error":"Offline application resource not found."}"#);
         return;
-    }
+    };
 
     match fs::read(&file) {
         Ok(bytes) => write_response(
@@ -2341,7 +2263,9 @@ fn handle_client(mut stream: TcpStream) {
     let method = parts.next().unwrap_or_default();
     let url_path = parts.next().unwrap_or_default();
 
-    if (url_path == "/survey-state" || url_path.starts_with("/survey-state?") || url_path == "/submission-archive" || url_path == "/submission-delivery" || url_path.starts_with("/submission-delivery?") || url_path == "/survey-archive-capabilities" || url_path == "/user-profile" || url_path == PRODUCTION_BUNDLE_PATH || url_path == PRODUCTION_META_PATH || url_path == PRODUCTION_KEY_PATH)
+    if (url_path == "/survey-state" || url_path.starts_with("/survey-state?") || url_path == "/submission-archive" || url_path == "/submission-delivery" || url_path.starts_with("/submission-delivery?") || url_path == "/survey-archive-capabilities" || url_path == "/user-profile" || url_path == PRODUCTION_BUNDLE_PATH || url_path == PRODUCTION_META_PATH || url_path == PRODUCTION_KEY_PATH
+        || matches!(url_path, "/snapshot" | "/snapshot-meta" | "/snapshot-index" | "/saved-queries" | "/theme-state")
+        || url_path == PRODUCTION_APP_INFO_PATH)
         && !credential_request_allowed(&headers) {
         write_json_response(stream, "HTTP/1.1 403 Forbidden", r#"{"ok":false,"error":"Origin not allowed"}"#);
         return;
@@ -2416,6 +2340,15 @@ fn handle_client(mut stream: TcpStream) {
     }
 
     if method == "POST" && url_path == HELPER_SHUTDOWN_PATH {
+        let host=request_header_value(&headers,"host").unwrap_or_default().to_ascii_lowercase();
+        if request_header_value(&headers,"origin").is_some() || !["127.0.0.1:43128","localhost:43128"].contains(&host.as_str()){
+            write_json_response(stream,"HTTP/1.1 403 Forbidden",r#"{"ok":false,"error":"Native localhost request required."}"#);
+            return;
+        }
+        if APP_UPDATE_IN_PROGRESS.load(Ordering::SeqCst) || SURVEY_ARCHIVE_LOCK.try_lock().is_err() {
+            write_json_response(stream,"HTTP/1.1 409 Conflict",r#"{"ok":false,"error":"The helper is currently saving or updating. Retry after completion."}"#);
+            return;
+        }
         write_json_response(
             stream,
             "HTTP/1.1 200 OK",
@@ -2448,6 +2381,25 @@ fn handle_client(mut stream: TcpStream) {
             }
         }
 
+        return;
+    }
+
+    if method=="GET" && url_path==PRODUCTION_APP_INFO_PATH {
+        let result=Client::builder().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(12)).build()
+            .map_err(|e|e.to_string()).and_then(|client|fetch_remote_app_manifest(&client));
+        match result {
+            Ok(manifest)=>{
+                let compatibility=validate_release_manifest(&manifest).and_then(|_|{
+                    if read_local_app_manifest().as_ref().map(|local|manifest_is_older(&manifest,local)).unwrap_or(false) {
+                        Err("Production manifest is older than the installed candidate.".into())
+                    }else{Ok(())}
+                });
+                write_json_response(stream,"HTTP/1.1 200 OK",&serde_json::json!({
+                    "version":manifest.version,"builtAt":manifest.built_at,"compatible":compatibility.is_ok(),"reason":compatibility.err()
+                }).to_string());
+            }
+            Err(error)=>write_json_response(stream,"HTTP/1.1 503 Service Unavailable",&serde_json::json!({"error":error}).to_string()),
+        }
         return;
     }
 
@@ -2752,7 +2704,9 @@ fn handle_client(mut stream: TcpStream) {
         serve_binary_file(stream, production_bundle_path(), "No synchronized production bundle is available.");
         return;
     }
-    if method == "GET" && (url_path == PRODUCTION_META_PATH || url_path == PRODUCTION_KEY_PATH) {
+    if method == "GET" && (url_path == PRODUCTION_META_PATH || url_path == PRODUCTION_KEY_PATH
+        || matches!(url_path, "/snapshot" | "/snapshot-meta" | "/snapshot-index" | "/saved-queries" | "/theme-state")
+        || url_path == PRODUCTION_APP_INFO_PATH) {
         serve_production_info(stream, url_path == PRODUCTION_KEY_PATH);
         return;
     }
@@ -2852,6 +2806,15 @@ fn start_local_api() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if let Some(running)=probe_running_helper(){
+        if running.version==HELPER_VERSION{return;}
+        if !request_running_helper_shutdown(){eprintln!("Previous Offline Helper is busy. Close it safely before starting the upgrade.");return;}
+        for _ in 0..50 {
+            if !helper_is_running(){break;}
+            thread::sleep(Duration::from_millis(100));
+        }
+        if helper_is_running(){eprintln!("Previous Offline Helper is still running. Upgrade deferred.");return;}
+    }
     let _ = ensure_workspace();
 
     tauri::Builder::default()
@@ -2884,4 +2847,55 @@ pub fn run() {
         .expect(
             "error while running NAIADD Offline Helper",
         );
+}
+
+#[cfg(test)]
+mod release_manifest_tests {
+    use super::*;
+
+    fn manifest(version: &str, built_at: &str) -> OfflineAppManifest {
+        OfflineAppManifest {
+            format: "NAIADD_OFFLINE_APP_MANIFEST_V1".into(),
+            version: version.into(),
+            built_at: built_at.into(),
+            compatibility_epoch: APP_COMPATIBILITY_EPOCH,
+            minimum_helper_version: HELPER_VERSION.into(),
+            files: ["index.html","data/data_entry_lists.json","data/species_list.json",
+                "data/distributions/observations/manifest.json","data/distributions/lookups/species-reference.json",
+                "spatial/counties.geojson","spatial/states.geojson","spatial/huc06.geojson","spatial/huc08.geojson",
+                "spatial/physiographic_provinces.geojson","spatial/distributions/huc10.geojson",
+                "spatial/distributions/huc12.geojson","spatial/distributions/te-waters.geojson"]
+                .iter().map(|path| OfflineAppFile { path: (*path).into(), size: 0, sha256: "0".repeat(64) }).collect(),
+        }
+    }
+
+    #[test]
+    fn reject_unsafe_windows_paths() {
+        for path in ["../drafts/a.json","/absolute","C:/outside","a/%2e%2e/x","a//b","a/./b","NUL.json","folder/abc."] {
+            assert!(safe_manifest_relative_path(path).is_none(), "{path}");
+        }
+        assert!(safe_manifest_relative_path("data/distributions/observations/manifest.json").is_some());
+    }
+
+    #[test]
+    fn gate_legacy_or_newer_helper_required_and_missing_resources() {
+        let mut release=manifest("new","2027-01-01T00:00:00.000Z");
+        assert!(validate_release_manifest(&release).is_ok());
+        release.compatibility_epoch=0;
+        assert!(validate_release_manifest(&release).is_err());
+        release.compatibility_epoch=APP_COMPATIBILITY_EPOCH;
+        release.minimum_helper_version="99.0.0".into();
+        assert!(validate_release_manifest(&release).is_err());
+        release.minimum_helper_version=HELPER_VERSION.into();
+        release.files.pop();
+        assert!(validate_release_manifest(&release).is_err());
+    }
+
+    #[test]
+    fn older_production_or_bundled_version_cannot_downgrade_candidate() {
+        let old=manifest("old","2026-12-01T00:00:00.000Z");
+        let new=manifest("new","2027-01-01T00:00:00.000Z");
+        assert!(manifest_is_older(&old,&new));
+        assert!(!manifest_is_older(&new,&old));
+    }
 }
