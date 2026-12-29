@@ -1,4 +1,4 @@
-# Build a local candidate only. Never installs, deploys, pushes, or edits C:\TSE\NAIADD.
+﻿# Build a local candidate only. Never installs, deploys, pushes, or edits C:\TSE\NAIADD.
 [CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
@@ -27,7 +27,7 @@ $rustInfo = @(& rustc -vV)
 if ($LASTEXITCODE -ne 0 -or ($rustInfo -notcontains 'host: x86_64-pc-windows-msvc')) {
     throw 'The x64 MSVC Rust toolchain is required. Check rustc -vV and Tauri Windows build prerequisites.'
 }
-$nodeMajor = [int](& node -p 'process.versions.node.split(".")[0]')
+$nodeMajor = [int]((node --version).Trim().TrimStart("v").Split(".")[0])
 if ($LASTEXITCODE -ne 0 -or $nodeMajor -lt 24) { throw 'Use Node.js 24 or newer to run the full TypeScript test suite.' }
 
 $tests = @(Get-ChildItem -Path 'scripts/test-*.mjs' -File | Sort-Object Name | ForEach-Object { $_.FullName })
