@@ -16,9 +16,11 @@ import {
   WORKFLOW_SESSION_EVENT,
 } from "../services/surveySessionService";
 import {
-  listMySubmissions,
+  loadSubmissionHistory,
   validateSubmissionSession,
 } from "../services/submissionService";
+import { DELIVERY_CHANGED, listLocalDeliveries } from "../services/submissionDeliveryStore";
+import { sameSurvey, type DeliveryRecord } from "../services/submissionDeliveryModel";
 import "../styles/DraftsPage.css";
 
 type DraftsPageProps = {
@@ -31,14 +33,18 @@ type DraftFilter =
   | "ready"
   | "submitted"
   | "queued"
-  | "merged";
+  | "merged"
+  | "delivery";
 
 type DraftStatus =
   | "In Progress"
   | "Ready to Submit"
   | "Submitted"
   | "Queued"
-  | "Merged";
+  | "Merged"
+  | "Delivery Pending"
+  | "Delivery Blocked"
+  | "Revision Conflict";
 
 type DraftSummary = {
   session: SurveySession;
@@ -58,6 +64,7 @@ const FILTERS: Array<{ id: DraftFilter; label: string }> = [
   { id: "submitted", label: "Submitted" },
   { id: "queued", label: "Queued" },
   { id: "merged", label: "Merged" },
+  { id: "delivery", label: "Local Delivery" },
 ];
 
 const STEP_LABELS: Record<DataEntryStep, string> = {
@@ -256,6 +263,7 @@ function matchesFilter(
   if (filter === "queued") {
     return status === "Queued";
   }
+  if (filter === "delivery") return status === "Delivery Pending" || status === "Delivery Blocked" || status === "Revision Conflict";
 
   return status === "Merged";
 }
@@ -437,6 +445,7 @@ function DraftCard({
         </div>
       </div>
 
+      {matchesFilter(draft.status, "delivery") && <p>Check Submission History for the frozen queued copy. Editing this draft does not modify an existing submission.</p>}
       <div className="draft-card-actions">
         <button
           type="button"
@@ -487,6 +496,7 @@ export default function DraftsPage({
   >([]);
   const [filter, setFilter] =
     useState<DraftFilter>("all");
+  const [localDeliveries, setLocalDeliveries] = useState<DeliveryRecord[]>([]);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState("");
@@ -504,15 +514,12 @@ export default function DraftsPage({
     setSessions(listSurveyDraftRecords(profile.uid));
 
     try {
-      if (
-        typeof navigator === "undefined" ||
-        navigator.onLine
-      ) {
-        const nextSubmissions =
-          await listMySubmissions(profile.uid);
-
-        setSubmissions(nextSubmissions);
-      }
+      const [history, deliveries] = await Promise.all([
+        loadSubmissionHistory(profile.uid), listLocalDeliveries(profile.uid),
+      ]);
+      setSubmissions(history.records);
+      setLocalDeliveries(deliveries);
+      if (history.cached) setMessage("Drafts are local. Submitted statuses are from saved history and may be out of date.");
     } catch {
       setError(
         "Saved drafts are available, but submitted survey statuses could not be refreshed.",
@@ -531,12 +538,19 @@ export default function DraftsPage({
       );
     };
 
+    const deliveryChanged = (event: Event) => {
+      if ((event as CustomEvent).detail?.uid !== profile.uid) return;
+      if ((event as CustomEvent).detail?.state === "confirmed") void refresh({ preserveMessages: true });
+      else void listLocalDeliveries(profile.uid).then(setLocalDeliveries).catch(console.warn);
+    };
+    window.addEventListener(DELIVERY_CHANGED, deliveryChanged);
     window.addEventListener(
       WORKFLOW_SESSION_EVENT,
       handleSessionChange,
     );
 
     return () => {
+      window.removeEventListener(DELIVERY_CHANGED, deliveryChanged);
       window.removeEventListener(
         WORKFLOW_SESSION_EVENT,
         handleSessionChange,
@@ -547,16 +561,26 @@ export default function DraftsPage({
   const drafts = useMemo<DraftSummary[]>(() => {
     return sessions
       .map(({ session, metadata }) => {
-        const submission = submissionForSession(
-          session,
-          submissions,
-        );
+        const remote = submissionForSession(session, submissions);
+        const local = localDeliveries.find(record => record.submission.metadata.collectionId === session.collectionId);
+        const matches = (candidate: SurveySubmission) => sameSurvey(candidate, {
+          ...candidate,
+          metadata: { ...candidate.metadata, collectionId: session.collectionId, ownerUid: session.ownerUid, specimenFormType: session.specimenFormType },
+          payload: { location: session.location, survey: session.survey, specimens: session.specimens },
+        });
+        const candidate = remote ?? local?.remoteSubmission ?? null;
+        const submission = candidate && matches(candidate) ? candidate : null;
+        const status: DraftStatus = (local && !matches(local.submission)) || (candidate && !submission)
+          ? "Revision Conflict"
+          : local?.state === "blocked" ? "Delivery Blocked"
+          : local?.state === "pending" && !submission ? "Delivery Pending"
+          : draftStatus(session, submission);
 
         return {
           session,
           metadata,
           submission,
-          status: draftStatus(session, submission),
+          status,
           surveyors: sessionSurveyors(session),
           currentStepLabel:
             STEP_LABELS[metadata.currentStep],
@@ -567,7 +591,7 @@ export default function DraftsPage({
           left.metadata.updatedAt,
         ),
       );
-  }, [sessions, submissions]);
+  }, [sessions, submissions, localDeliveries]);
 
   const counts = useMemo(() => {
     return drafts.reduce(
@@ -595,6 +619,7 @@ export default function DraftsPage({
         if (draft.status === "Merged") {
           result.merged += 1;
         }
+        if (matchesFilter(draft.status, "delivery")) result.delivery += 1;
 
         return result;
       },
@@ -604,6 +629,7 @@ export default function DraftsPage({
         submitted: 0,
         queued: 0,
         merged: 0,
+        delivery: 0,
       },
     );
   }, [drafts]);
@@ -784,6 +810,7 @@ export default function DraftsPage({
           value={counts.merged}
           detail="Included in a published dataset"
         />
+        <DraftMetric label="Local Delivery" value={counts.delivery} detail="Pending or needs attention" />
       </section>
 
       {(message || error) && (

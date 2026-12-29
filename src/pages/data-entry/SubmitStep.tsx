@@ -1,5 +1,5 @@
-import { useMemo, useRef, useState } from "react";
-import { auth } from "../../firebase";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { UserProfile } from "../../types/user";
 import { submitSurvey } from "../../services/submissionService";
 import {
   saveSurveySession, flushLocalSurveyStorage, flushSurveyStateBackup,
@@ -14,8 +14,9 @@ import "../../styles/SubmitStep.css";
 
 type Props = {
   session: SurveySession;
+  profile: UserProfile;
   onBack: () => void;
-  onStartNewSurvey: () => void;
+  onStartNewSurvey: (confirmed: boolean) => void;
 };
 
 type AnyRecord = Record<string, unknown>;
@@ -128,6 +129,7 @@ function validationMessage(
 
 export default function SubmitStep({
   session,
+  profile,
   onBack,
   onStartNewSurvey,
 }: Props) {
@@ -135,6 +137,13 @@ export default function SubmitStep({
     useState<ScreenState>("ready");
   const [stage, setStage] = useState<Stage>("package");
   const [message, setMessage] = useState("");
+  const [failureCode, setFailureCode] = useState("");
+  const failureDialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (screenState === "failed" && failureDialog.current && !failureDialog.current.open) {
+      failureDialog.current.showModal();
+    }
+  }, [screenState]);
   const [draftVerified, setDraftVerified] = useState(false);
   const [physicalBackupPending, setPhysicalBackupPending] = useState(false);
   const [fileMessage, setFileMessage] = useState("");
@@ -246,6 +255,7 @@ export default function SubmitStep({
     if (inFlight.current) return;
     inFlight.current = true;
     setScreenState("saving");
+    setFailureCode("");
     setMessage("");
     setWarnings([]);
     setDraftVerified(false);
@@ -269,6 +279,7 @@ export default function SubmitStep({
     if (inFlight.current) return;
     inFlight.current = true;
     setMessage("");
+    setFailureCode("");
     setWarnings([]);
     setDraftVerified(false);
     setPhysicalBackupPending(false);
@@ -280,18 +291,6 @@ export default function SubmitStep({
       await flushLocalSurveyStorage(session.ownerUid);
       setDraftVerified(true);
 
-      if (!navigator.onLine) {
-        setPhysicalBackupPending(!(await flushSurveyStateBackup(session.ownerUid)));
-        setScreenState("offline");
-        return;
-      }
-      const currentUser = auth.currentUser;
-      if (!currentUser) {
-        setMessage("Your sign-in session is no longer available. Sign in again before submitting.");
-        setScreenState("failed");
-        return;
-      }
-
       await delay(100);
       setStage("validate");
       await delay(100);
@@ -299,14 +298,15 @@ export default function SubmitStep({
       const result = await submitSurvey({
         session: saved,
         submitter: {
-          uid: currentUser.uid,
-          email: currentUser.email ?? "",
-          displayName: currentUser.displayName ?? "",
+          uid: profile.uid,
+          email: profile.email,
+          displayName: profile.displayName,
         },
       });
       setPhysicalBackupPending(result.physicalBackupPending ?? false);
 
       if (!result.ok) {
+        setFailureCode(result.code);
         if (result.code === "offline") {
           setScreenState("offline");
           return;
@@ -322,7 +322,8 @@ export default function SubmitStep({
 
       setSubmission(result.submission);
       setWarnings(result.warnings);
-      setScreenState("success");
+      setMessage(result.deliveryMessage);
+      setScreenState(result.delivery === "confirmed" ? "success" : "offline");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "The submission could not be added to the DBA queue.");
       setScreenState("failed");
@@ -331,7 +332,7 @@ export default function SubmitStep({
 
   const backupNotice = physicalBackupPending && (
     <p role="status" className="submitAuditNote">
-      Permanent workspace backup is pending. The local browser backup is retained and will retry when the updated Offline Helper is available.
+      Permanent workspace backup or delivery-queue transfer is pending. Keep this browser’s data; start the updated Offline Helper before switching between online and offline apps, or download the survey file.
     </p>
   );
   const fileAction = (
@@ -357,7 +358,7 @@ export default function SubmitStep({
           <h2>Preparing survey submission</h2>
           <p>
             Keep this page open while NAIADD validates the survey and
-            adds it to the secure Firestore queue.
+            saves it locally and verifies delivery to Firestore when online.
           </p>
 
           <div
@@ -381,7 +382,7 @@ export default function SubmitStep({
             <StageRow
               complete={false}
               active={stage === "queue"}
-              text="Adding survey to Firestore queue"
+              text="Saving and verifying delivery"
             />
           </div>
         </section>
@@ -400,11 +401,9 @@ export default function SubmitStep({
         <section className="submitResultCard success">
           <div className="submitStateIcon">✓</div>
           <p className="submitKicker">Submission Complete</p>
-          <h2>Survey queued successfully</h2>
+          <h2>Survey delivery confirmed</h2>
           <p>
-            The completed survey is now stored in NAIADD&apos;s secure
-            Firestore submission queue and is ready for DBA
-            processing.
+            The matching survey has been read back from NAIADD&apos;s secure Firestore submission system. Its latest DBA status is shown below.
           </p>
 
           <div className="submitResultSummary">
@@ -450,7 +449,7 @@ export default function SubmitStep({
             <button
               type="button"
               className="submitPrimaryButton"
-              onClick={onStartNewSurvey}
+              onClick={() => onStartNewSurvey(true)}
             >
               + Start New Survey
             </button>
@@ -465,7 +464,7 @@ export default function SubmitStep({
           </div>
 
           <p className="submitAuditNote">
-            Firestore acknowledged the queue write. Starting a new survey removes the draft from the active list, not the permanent archives.
+            Firestore returned the matching survey from the server. Starting a new survey removes the draft from the active list, not the permanent archives.
           </p>
           {backupNotice}
           {fileAction}
@@ -479,33 +478,15 @@ export default function SubmitStep({
       <main className="submitStep submitCenteredState">
         <section className="submitResultCard warning">
           <div className="submitStateIcon">⌁</div>
-          <p className="submitKicker">No Internet Connection</p>
-          <h2>Your survey is still safe</h2>
-          <p>
-            The survey remains saved on this device. Return to this
-            page and submit after an internet connection is
-            available.
-          </p>
-
+          <p className="submitKicker">Local Submission Queue</p>
+          <h2>Saved for delivery — not yet received by the DBA</h2>
+          <p>Your complete survey is saved locally. NAIADD will retry automatically in an online session with your account. The draft is retained.</p>
+          {message && <div className="submitInlineMessage">{message}</div>}
+          <p className="submitAuditNote">Check Submission History for delivery progress. The queued survey is a frozen copy; edits to the draft do not change that copy.</p>
           <div className="submitResultActions">
-            <button
-              type="button"
-              className="submitPrimaryButton"
-              onClick={() => {
-                setMessage("");
-                setScreenState("ready");
-              }}
-            >
-              Check Again
-            </button>
-
-            <button
-              type="button"
-              className="submitSecondaryButton"
-              onClick={onBack}
-            >
-              Return to Review
-            </button>
+            <button type="button" className="submitPrimaryButton" onClick={() => onStartNewSurvey(false)}>+ Start New Survey</button>
+            <button type="button" className="submitSecondaryButton" onClick={submitToDba}>Check / Retry Delivery</button>
+            <button type="button" className="submitSecondaryButton" onClick={onBack}>Return to Review</button>
           </div>
           {backupNotice}
           {fileAction}
@@ -517,6 +498,14 @@ export default function SubmitStep({
   if (screenState === "failed") {
     return (
       <main className="submitStep submitCenteredState">
+        <dialog ref={failureDialog} className="submitFailureDialog" aria-labelledby="submissionFailureTitle">
+          <h2 id="submissionFailureTitle">Delivery could not be completed</h2>
+          <p>{draftVerified ? "Your survey draft remains saved locally." : "Local storage could not be verified. Download the survey file before leaving."}</p>
+          {failureCode && <p><strong>Error code:</strong> {failureCode}</p>}
+          {message && <p className="submitFailureDetail">{message}</p>}
+          {physicalBackupPending && <p>The physical workspace backup or queue transfer is still pending.</p>}
+          <button type="button" className="submitSecondaryButton" onClick={() => failureDialog.current?.close()}>Close Details</button>
+        </dialog>
         <section className="submitResultCard danger">
           <div className="submitStateIcon">!</div>
           <p className="submitKicker">
@@ -688,8 +677,7 @@ export default function SubmitStep({
           <p className="submitKicker">Completed Survey</p>
           <h3>Submit to DBA</h3>
           <p>
-            Validate the finished survey and add it to the secure
-            Firestore queue for DBA processing.
+            Validate the finished survey, save a permanent submission copy, and send it to the DBA. If offline, delivery resumes in an online session.
           </p>
 
           <ul>

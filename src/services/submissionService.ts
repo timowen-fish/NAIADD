@@ -1,19 +1,24 @@
 import {
   collection,
   doc,
-  getDoc,
   getDocFromServer,
-  getDocs,
-  limit,
+  getDocsFromServer,
   query,
-  serverTimestamp,
-  setDoc,
   where,
   type DocumentData,
 } from "firebase/firestore";
 import { auth, db } from "../firebase";
 import type { SurveySession } from "../types/surveySession";
-import { archiveSubmissionLocally } from "./surveySessionService";
+import { commitSubmissionAttempt, flushHelperArchives } from "./surveyDurability";
+import {
+  advanceDelivery, cleanJson, createCommitBody, deliveryId, permanentDeliveryError,
+  retryDelay, sameSurvey, verifyDelivery, type DeliveryRecord,
+} from "./submissionDeliveryModel";
+import {
+  listLocalDeliveries, mirrorDelivery, putDelivery, readHistory, restoreHelperDeliveries, writeHistory,
+} from "./submissionDeliveryStore";
+import type { UserProfile, UserRole } from "../types/user";
+import { hasPermission } from "../utils/permissions";
 import {
   SUBMISSION_SCHEMA_VERSION,
   type SubmissionBuildInput,
@@ -35,7 +40,7 @@ type UnknownRecord = Record<string, unknown>;
 
 const DEFAULT_APP_VERSION = "0.0.0";
 const SUBMISSIONS_COLLECTION = "submissions";
-const DEFAULT_LIST_LIMIT = 100;
+const DEFAULT_LIST_LIMIT = Number.MAX_SAFE_INTEGER;
 
 function asRecord(value: unknown): UnknownRecord {
   return value && typeof value === "object"
@@ -420,7 +425,7 @@ export function buildSurveySubmission(
   const now = input.now ?? new Date();
   const nowIso = now.toISOString();
   const status: SubmissionStatus = input.status ?? "Queued";
-  const submissionId = createSubmissionId(
+  const submissionId = input.submissionId ?? createSubmissionId(
     submitter,
     submissionDateFromSession(session),
     session.id,
@@ -473,7 +478,7 @@ export function buildSurveySubmission(
       actorType: "user",
       actorUid: submitter.uid,
       actorDisplayName: submitter.displayName || null,
-      message: "Survey added to the Firestore submission queue.",
+      message: "Survey submitted for DBA review.",
       fromBusinessStatus: "Draft",
       toBusinessStatus: status,
       fromProcessingState: "Pending",
@@ -522,34 +527,6 @@ function failure(
   };
 }
 
-function firestoreFailureCode(error: unknown): SubmitSurveyFailureCode {
-  const code = cleanText(asRecord(error).code).toLowerCase();
-
-  if (code.includes("permission-denied")) {
-    return "permission-denied";
-  }
-
-  if (code.includes("already-exists")) {
-    return "duplicate-submission";
-  }
-
-  return "firestore-write-failed";
-}
-
-function firestoreFailureMessage(
-  code: SubmitSurveyFailureCode,
-): string {
-  if (code === "permission-denied") {
-    return "Firestore denied permission to create this submission.";
-  }
-
-  if (code === "duplicate-submission") {
-    return "This survey has already been submitted.";
-  }
-
-  return "The survey could not be written to the Firestore submission queue.";
-}
-
 function documentSubmission(
   data: DocumentData,
 ): SurveySubmission | null {
@@ -563,209 +540,223 @@ function documentSubmission(
     return null;
   }
 
-  return data as SurveySubmission;
+  // Do not persist Firestore Timestamp objects or other SDK-specific fields.
+  return {
+    schemaVersion: data.schemaVersion,
+    metadata: data.metadata,
+    payload: data.payload,
+    processing: data.processing,
+    history: data.history ?? [],
+  } as SurveySubmission;
 }
 
-export async function submitSurvey(
-  input: SubmitSurveyInput,
-): Promise<SubmitSurveyResult> {
-  const currentUser = auth.currentUser;
+function canDeliver(uid: string): boolean {
+  return navigator.onLine && auth.currentUser?.uid === uid &&
+    !(["localhost", "127.0.0.1"].includes(location.hostname) &&
+      new URLSearchParams(location.search).get("session") === "offline");
+}
 
-  if (!currentUser) {
-    return failure(
-      "authentication-required",
-      "You must be signed in before submitting a survey.",
-    );
+function bounded<T>(promise: Promise<T>, ms = 12000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  return Promise.race([promise, new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Server confirmation timed out; delivery will be checked again.")), ms);
+  })]).finally(() => clearTimeout(timer));
+}
+
+class DeliveryError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) { super(message); this.code = code; }
+}
+
+async function existingSubmission(record: DeliveryRecord): Promise<SurveySubmission | null> {
+  if (!canDeliver(record.uid)) throw new Error("Waiting for the matching online account.");
+  // Also reconcile submissions made by earlier NAIADD versions, whose document
+  // IDs used the submitter name and local timestamp instead of a stable hash.
+  const snapshot = await bounded(getDocsFromServer(query(
+    collection(db, SUBMISSIONS_COLLECTION),
+    where("metadata.ownerUid", "==", record.uid),
+    where("metadata.collectionId", "==", record.submission.metadata.collectionId),
+  )));
+  if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) {
+    throw new Error("Firestore did not return an authoritative submission result.");
   }
+  if (!canDeliver(record.uid)) throw new Error("The online session changed; confirmation will be retried.");
+  const found = snapshot.docs.map(item => documentSubmission(item.data()));
+  if (!found.length) return null;
+  if (found.length === 1 && found[0] && sameSurvey(record.submission, found[0])) return found[0];
+  throw new DeliveryError("conflict", "The DBA queue already contains a different or duplicate survey with this Collection ID. No existing submission was changed. Contact the DBA before retrying.");
+}
 
-  if (currentUser.uid !== input.submitter.uid) {
-    return failure(
-      "authentication-required",
-      "The signed-in account does not match the submitting user.",
-    );
+async function createRemoteSubmission(record: DeliveryRecord): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !canDeliver(record.uid)) throw new Error("Waiting for the matching online account.");
+  const serverProfile = await bounded(getDocFromServer(doc(db, "users", record.uid)));
+  const role = serverProfile.data()?.role as UserRole | undefined;
+  if (serverProfile.metadata.hasPendingWrites || !serverProfile.exists() ||
+      serverProfile.data()?.active !== true || !role || !["admin", "power_user", "biologist", "technician"].includes(role)) {
+    throw new DeliveryError("PERMISSION_DENIED", "The current account does not have active survey submission permission.");
   }
-
-  if (input.session.ownerUid !== input.submitter.uid) {
-    return failure(
-      "owner-mismatch",
-      "This survey belongs to a different user and cannot be submitted from this account.",
-    );
-  }
-
-  if (
-    typeof navigator !== "undefined" &&
-    !navigator.onLine
-  ) {
-    return failure(
-      "offline",
-      "An internet connection is required to add this survey to the Firestore queue.",
-    );
-  }
-
-  const built = buildSurveySubmission({
-    session: input.session,
-    submitter: input.submitter,
-    appVersion: input.appVersion,
-    status: "Queued",
+  const projectId = db.app.options.projectId;
+  if (!projectId) throw new Error("Firestore project is not configured.");
+  const token = await bounded(user.getIdToken());
+  if (!canDeliver(record.uid)) throw new Error("The online account changed; delivery paused.");
+  // The normal Firebase user token applies the very same Firestore rules.
+  // An exists:false precondition prevents any overwrite, even by an admin.
+  const response = await fetch(`https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents:commit`, {
+    method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify(createCommitBody(projectId, record.submission)),
+    signal: AbortSignal.timeout(15000),
   });
-
-  if (!built.ok) {
-    return failure(
-      "validation-failed",
-      "The survey contains validation errors and was not submitted.",
-      {
-        errors: built.errors,
-        warnings: built.warnings,
-      },
-    );
+  const body = await response.json();
+  if (!response.ok) throw new DeliveryError(String(body?.error?.status ?? response.status),
+    `Firestore ${body?.error?.status ?? response.status}: ${body?.error?.message ?? "Submission write failed."}`);
+  if (!body?.commitTime || !Array.isArray(body.writeResults) || body.writeResults.length !== 1) {
+    throw new Error("Firestore did not return a valid commit acknowledgement.");
   }
+}
 
-  const { submission, warnings } = built;
-  const submissionRef = doc(
-    db,
-    SUBMISSIONS_COLLECTION,
-    submission.metadata.submissionId,
-  );
+const attempts = new Map<string, Promise<DeliveryRecord>>();
+function deliver(record: DeliveryRecord): Promise<DeliveryRecord> {
+  const key = record.uid + ":" + record.id;
+  const running = attempts.get(key);
+  if (running) return running;
+  const task = (async () => {
+    // Read latest local state before each attempt, including cross-tab receipts.
+    const latest = (await listLocalDeliveries(record.uid)).find(r => r.id === record.id) ?? record;
+    if (latest.state === "confirmed" || !canDeliver(latest.uid)) return latest;
+    let current = await putDelivery(advanceDelivery(latest, {
+      state: "pending", attempts: latest.attempts + 1, nextAttemptAt: Date.now() + retryDelay(latest.attempts + 1),
+    }));
+    if (current.state === "confirmed") return current;
+    try {
+      const remote = await verifyDelivery(() => existingSubmission(current), () => createRemoteSubmission(current));
+      current = await putDelivery(advanceDelivery(current, {
+        state: "confirmed", confirmedAt: new Date().toISOString(), remoteSubmission: remote,
+        lastError: null, nextAttemptAt: 0,
+      }));
+    } catch (error) {
+      const code = String(asRecord(error).code ?? "");
+      current = await putDelivery(advanceDelivery(current, {
+        state: permanentDeliveryError(code) ? "blocked" : "pending",
+        lastError: error instanceof Error ? error.message : "Delivery could not be verified.",
+      }));
+    }
+    await mirrorDelivery(current);
+    return current;
+  })().finally(() => attempts.delete(key));
+  attempts.set(key, task);
+  return task;
+}
 
-  let physicalBackupPending: boolean;
-  try {
-    physicalBackupPending = !(await archiveSubmissionLocally(submission));
-  } catch (error) {
-    return failure(
-      "local-backup-failed",
-      "Submission was not sent because its permanent local backup could not be recorded. Export your survey JSON before retrying.",
-      { warnings, cause: error },
-    );
-  }
-
-  try {
-    /*
-     * Write first.
-     *
-     * Non-admin users may CREATE their own submission, but a preflight
-     * getDoc() can be denied when the target document does not exist yet.
-     * Writing first allows Firestore to evaluate the create rule directly.
-     *
-     * If this document already exists, setDoc() is evaluated as an UPDATE.
-     * Non-admin users are intentionally not allowed to update queued
-     * submissions, so an existing submission cannot be overwritten.
-     */
-    await setDoc(submissionRef, {
-      ...submission,
-
-      /**
-       * Firestore-authoritative queue timestamps.
-       *
-       * ISO timestamps inside the typed submission remain useful offline and
-       * for display. These server timestamps provide authoritative ordering
-       * for backend processors and administrative queue views.
-       */
-      serverTimestamps: {
-        createdAt: serverTimestamp(),
-        queuedAt: serverTimestamp(),
-      },
-    });
-
-    return {
-      ok: true,
-      submission,
-      submissionId: submission.metadata.submissionId,
-      physicalBackupPending,
-      warnings,
-    };
-  } catch (error) {
-    const code = firestoreFailureCode(error);
-
-    /*
-     * A retry of an already-successful submission can be reported as
-     * permission-denied because setDoc() is now an UPDATE. Once the document
-     * exists, its owner can read it. If it is the same survey, treat that as
-     * the original successful submission rather than an error.
-     */
-    if (code === "permission-denied") {
-      try {
-        const existingSnapshot = await getDocFromServer(submissionRef);
-
-        if (existingSnapshot.exists()) {
-          const existing = documentSubmission(existingSnapshot.data());
-
-          if (
-            existing &&
-            existing.metadata.ownerUid === input.submitter.uid &&
-            existing.metadata.collectionId ===
-              submission.metadata.collectionId
-          ) {
-            return {
-              ok: true,
-              submission: existing,
-              submissionId: existing.metadata.submissionId,
-              physicalBackupPending,
-              warnings:
-                existing.processing?.validationIssues ?? warnings,
-            };
-          }
-
-          if (existing) {
-            return failure(
-              "duplicate-submission",
-              "A different submission already uses this submission ID.",
-              { warnings, physicalBackupPending },
-            );
-          }
-        }
-      } catch {
-        // Preserve the original Firestore error below.
+const syncing = new Map<string, Promise<void>>();
+export function syncSubmissionDelivery(profile: UserProfile): Promise<void> {
+  if (!profile.active) return Promise.resolve();
+  const uid = profile.uid;
+  const existing = syncing.get(uid);
+  if (existing) return existing;
+  const task = (async () => {
+    const helperAvailable = await restoreHelperDeliveries(uid);
+    for (const record of await listLocalDeliveries(uid)) {
+      if (helperAvailable) await mirrorDelivery(record);
+      if (hasPermission(profile.role, "submitDrafts") && record.state === "pending" && record.nextAttemptAt <= Date.now() && canDeliver(uid)) {
+        await deliver(record);
       }
     }
-
-    return failure(code, firestoreFailureMessage(code), {
-      warnings,
-      physicalBackupPending,
-      cause: error,
-    });
-  }
+  })().finally(() => syncing.delete(uid));
+  syncing.set(uid, task);
+  return task;
 }
 
-export async function getSubmission(
-  submissionId: string,
-): Promise<SurveySubmission | null> {
-  const trimmedId = submissionId.trim();
+export async function retrySubmissionDelivery(profile: UserProfile, id: string): Promise<void> {
+  if (!profile.active || !hasPermission(profile.role, "submitDrafts") || !canDeliver(profile.uid)) throw new Error("Sign in online with the original active account to retry.");
+  const record = (await listLocalDeliveries(profile.uid)).find(r => r.id === id);
+  if (!record || record.state === "confirmed") return;
+  await deliver(record);
+}
 
-  if (!trimmedId) return null;
+export async function submitSurvey(input: SubmitSurveyInput): Promise<SubmitSurveyResult> {
+  const uid = input.submitter.uid;
+  if (auth.currentUser && auth.currentUser.uid !== uid) {
+    return failure("authentication-required", "The signed-in account does not match the submitting user.");
+  }
+  if (!uid || input.session.ownerUid !== uid) {
+    return failure("owner-mismatch", "This survey belongs to a different user and cannot be submitted from this account.");
+  }
+  const id = await deliveryId(uid, collectionIdFromSession(input.session));
+  const built = buildSurveySubmission({ ...input, submissionId: id, status: "Queued" });
+  if (!built.ok) return failure("validation-failed", "The survey contains validation errors and was not submitted.", { errors: built.errors, warnings: built.warnings });
+  const { warnings } = built;
+  let record: DeliveryRecord;
+  try {
+    const submission = cleanJson(built.submission) as SurveySubmission;
+    // Record every attempted survey package, even if it conflicts with an
+    // existing queued revision. The original draft is never removed here.
+    await commitSubmissionAttempt(submission);
+    void flushHelperArchives(uid).catch(console.warn);
+    await restoreHelperDeliveries(uid);
+    const previous = (await listLocalDeliveries(uid)).find(r => r.id === id);
+    if (previous && !sameSurvey(previous.submission, submission)) {
+      throw new Error("A different survey revision is already queued for this Collection ID. Use Submission History to check the saved version; the edited draft is retained.");
+    }
+    record = previous ?? await putDelivery({
+      id, uid, sessionId: input.session.id, submission, state: "pending",
+      updatedAt: new Date().toISOString(), attempts: 0, nextAttemptAt: 0,
+      lastError: null, confirmedAt: null, remoteSubmission: null,
+    });
+  } catch (error) {
+    return failure("local-backup-failed", "The survey was not sent. Local queue storage failed or a different revision already uses this Collection ID.", { warnings, cause: error });
+  }
+  // Attempt a physical workspace backup before sending, but an unavailable
+  // helper does not prevent a transactionally saved browser queue from working.
+  let workspaceSaved = await mirrorDelivery(record);
+  if (canDeliver(uid) && !record.lastError?.startsWith("A different frozen copy exists")) {
+    record = await deliver(record);
+    workspaceSaved = await mirrorDelivery(record);
+  }
+  if (record.state === "blocked") {
+    return failure("firestore-write-failed", "Delivery requires attention. The original submission is retained in Submission History. " + (record.lastError ?? ""), { warnings, physicalBackupPending: !workspaceSaved });
+  }
+  return {
+    ok: true, delivery: record.state === "confirmed" ? "confirmed" : "pending",
+    deliveryMessage: record.lastError ?? (record.state === "pending" ? "Waiting for an online session with the original account." : ""),
+    submission: record.remoteSubmission ?? record.submission,
+    submissionId: (record.remoteSubmission ?? record.submission).metadata.submissionId,
+    physicalBackupPending: !workspaceSaved, warnings,
+  };
+}
 
-  const snapshot = await getDoc(
-    doc(db, SUBMISSIONS_COLLECTION, trimmedId),
-  );
-
-  if (!snapshot.exists()) return null;
-
+export async function getSubmission(submissionId: string): Promise<SurveySubmission | null> {
+  if (!submissionId.trim()) return null;
+  const snapshot = await bounded(getDocFromServer(doc(db, SUBMISSIONS_COLLECTION, submissionId.trim())));
+  if (!snapshot.exists() || snapshot.metadata.hasPendingWrites) return null;
   return documentSubmission(snapshot.data());
 }
 
-export async function listMySubmissions(
-  ownerUid: string,
-  maximumResults = DEFAULT_LIST_LIMIT,
-): Promise<SurveySubmission[]> {
-  const trimmedUid = ownerUid.trim();
+export async function listMySubmissions(ownerUid: string, maximumResults = DEFAULT_LIST_LIMIT): Promise<SurveySubmission[]> {
+  if (!ownerUid.trim()) return [];
+  if (!canDeliver(ownerUid)) throw new Error("An online session with the original account is required.");
+  const snapshot = await bounded(getDocsFromServer(query(collection(db, SUBMISSIONS_COLLECTION), where("metadata.ownerUid", "==", ownerUid))));
+  if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites || !canDeliver(ownerUid)) throw new Error("Server history could not be verified.");
+  const records = snapshot.docs.map(item => documentSubmission(item.data()))
+    .filter((item): item is SurveySubmission => item !== null)
+    .sort((left, right) => right.metadata.createdAt.localeCompare(left.metadata.createdAt));
+  return records.slice(0, Math.max(1, maximumResults));
+}
 
-  if (!trimmedUid) return [];
-
-  const submissionsQuery = query(
-    collection(db, SUBMISSIONS_COLLECTION),
-    where("metadata.ownerUid", "==", trimmedUid),
-    limit(Math.max(1, maximumResults)),
-  );
-
-  const snapshot = await getDocs(submissionsQuery);
-
-  return snapshot.docs
-    .map((item) => documentSubmission(item.data()))
-    .filter(
-      (item): item is SurveySubmission => item !== null,
-    )
-    .sort((left, right) =>
-      right.metadata.createdAt.localeCompare(
-        left.metadata.createdAt,
-      ),
-    );
+export async function loadSubmissionHistory(uid: string): Promise<{ records: SurveySubmission[]; checkedAt: string; cached: boolean }> {
+  try {
+    const records = await listMySubmissions(uid, Number.MAX_SAFE_INTEGER);
+    try { await writeHistory(uid, records); } catch (error) { console.warn("History cache unavailable:", error); }
+    return { records, checkedAt: new Date().toISOString(), cached: false };
+  } catch {
+    const cache = await readHistory(uid);
+    const records = new Map((cache?.records ?? []).map(r => [r.metadata.submissionId, r]));
+    for (const delivery of await listLocalDeliveries(uid)) {
+      const receipt = delivery.remoteSubmission;
+      if (delivery.state === "confirmed" && receipt && !records.has(receipt.metadata.submissionId)) {
+        records.set(receipt.metadata.submissionId, receipt);
+      }
+    }
+    return { records: [...records.values()].sort((a,b) => b.metadata.createdAt.localeCompare(a.metadata.createdAt)), checkedAt: cache?.checkedAt ?? "", cached: true };
+  }
 }

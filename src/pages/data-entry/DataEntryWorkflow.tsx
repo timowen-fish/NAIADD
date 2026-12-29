@@ -296,8 +296,8 @@ export default function DataEntryWorkflow({
     update({ specimens: rows }, "review");
   }
 
-  function handleSubmittedSurvey(): void {
-    deleteSurveyDraft(profile.uid, session.id);
+  function handleSubmittedSurvey(confirmed: boolean): void {
+    if (confirmed) deleteSurveyDraft(profile.uid, session.id);
     clearSurveySession(profile.uid);
     openFreshSurvey();
   }
@@ -449,6 +449,7 @@ export default function DataEntryWorkflow({
 
       {step === "submit" && (
         <SubmitStep
+          profile={profile}
           session={session}
           onBack={() => goToStep("review")}
           onStartNewSurvey={handleSubmittedSurvey}

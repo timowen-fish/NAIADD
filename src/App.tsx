@@ -21,6 +21,7 @@ import {
   initializeSurveyStorage, flushLocalSurveyStorage, flushSurveyStateBackup,
   hasUnsavedSurveyStorage, SURVEY_STORAGE_FAILED_EVENT,
 } from "./services/surveySessionService";
+import { syncSubmissionDelivery } from "./services/submissionService";
 import { initializeVadmaTheme } from "./theme/themeService";
 import type { UserProfile } from "./types/user";
 import { auth, authPersistenceReady } from "./firebase";
@@ -118,6 +119,21 @@ export default function App() {
       window.clearInterval(timer);
     };
   }, [userProfile]);
+  useEffect(() => {
+    if (!userProfile?.active) return;
+    const profile = userProfile;
+    const retry = () => { void syncSubmissionDelivery(profile).catch(console.warn); };
+    retry();
+    window.addEventListener("online", retry);
+    window.addEventListener("focus", retry);
+    const timer = window.setInterval(retry, 30_000);
+    return () => {
+      window.removeEventListener("online", retry);
+      window.removeEventListener("focus", retry);
+      window.clearInterval(timer);
+    };
+  }, [userProfile]);
+
   const [activeSection, setActiveSection] =
     useState<AppRouteId>("dashboard");
   const [pendingSection, setPendingSection] =

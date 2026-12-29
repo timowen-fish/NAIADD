@@ -1,9 +1,7 @@
 import {
   collection,
   doc,
-  getDocs,
-  limit,
-  query,
+  getDocsFromServer,
   runTransaction,
   type DocumentData,
 } from "firebase/firestore";
@@ -20,7 +18,6 @@ import type {
 import type { UserProfile } from "../types/user";
 
 const SUBMISSIONS_COLLECTION = "submissions";
-const DEFAULT_QUEUE_LIMIT = 500;
 
 export type SubmissionQueueRecord = {
   documentId: string;
@@ -285,14 +282,12 @@ export function submissionPayload(
 }
 
 export async function listSubmissionQueue(
-  maximumResults = DEFAULT_QUEUE_LIMIT,
+  maximumResults = Number.MAX_SAFE_INTEGER,
 ): Promise<SubmissionQueueRecord[]> {
-  const queueQuery = query(
-    collection(db, SUBMISSIONS_COLLECTION),
-    limit(Math.max(1, maximumResults)),
-  );
-
-  const snapshot = await getDocs(queueQuery);
+  // Do not limit an unordered document-ID query before sorting: it can hide
+  // brand-new submissions or older items still awaiting DBA review.
+  const snapshot = await getDocsFromServer(collection(db, SUBMISSIONS_COLLECTION));
+  if (snapshot.metadata.hasPendingWrites) throw new Error("DBA queue is not yet server-verified.");
 
   return snapshot.docs
     .map((document) =>
@@ -305,7 +300,7 @@ export async function listSubmissionQueue(
       right.submission.metadata.createdAt.localeCompare(
         left.submission.metadata.createdAt,
       ),
-    );
+    ).slice(0, Math.max(1, maximumResults));
 }
 
 export async function approveSubmission(

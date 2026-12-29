@@ -1760,6 +1760,37 @@ mod survey_archive_tests {
         assert!(merged["data"]["activeSession"].is_null());
     }
 
+    fn delivery_fixture(state: &str, n: u8) -> Value {
+        let id = format!("SUB_NAIADD_{}", "a".repeat(64));
+        let submission = serde_json::json!({"schemaVersion":1,
+            "metadata":{"submissionId":id.clone(),"ownerUid":"test","submittedByUid":"test",
+            "collectionId":"COL-001","specimenFormType":"quads"},
+            "payload":{"location":{},"survey":{},"specimens":[{"Quantity":3}]}});
+        let remote = if state == "confirmed" { submission.clone() } else { Value::Null };
+        serde_json::json!({"id":id,"uid":"test","sessionId":"test-session","submission":submission,
+            "state":state,"updatedAt":stamp(n),"attempts":0,"nextAttemptAt":0,
+            "confirmedAt":if state == "confirmed" { Some(stamp(n)) } else { None },
+            "remoteSubmission":remote,"lastError":null})
+    }
+
+    #[test]
+    fn delivery_receipts_are_terminal_and_owner_scoped() {
+        let confirmed = delivery_fixture("confirmed", 2);
+        let pending = delivery_fixture("pending", 9);
+        assert!(valid_delivery(&confirmed, "test"));
+        assert!(!valid_delivery(&confirmed, "another-user"));
+        assert_eq!(merge_delivery_record(&confirmed, &pending).unwrap(), confirmed);
+        assert_eq!(merge_delivery_record(&pending, &confirmed).unwrap()["state"], "confirmed");
+    }
+
+    #[test]
+    fn delivery_payload_conflicts_do_not_replace_records() {
+        let original = delivery_fixture("pending", 1);
+        let mut changed = delivery_fixture("pending", 2);
+        changed["submission"]["payload"]["specimens"][0]["Quantity"] = serde_json::json!(7);
+        assert!(merge_delivery_record(&original, &changed).is_err());
+    }
+
     #[test]
     fn archive_versions_are_immutable_and_identical_content_is_deduplicated() {
         let dir = std::env::temp_dir().join(format!("naiadd-archive-test-{}-{}", std::process::id(),
@@ -1855,6 +1886,123 @@ fn save_submission_archive(stream: TcpStream, request: &[u8]) {
         Err(error) => {
             eprintln!("Submission archive failed: {error}");
             write_json_response(stream, "HTTP/1.1 500 Internal Server Error", r#"{"ok":false,"error":"Submission archive failed"}"#);
+        }
+    }
+}
+
+// The local delivery queue is independent of the draft list. Each user and
+// delivery ID has its own atomic record; confirmed receipts cannot be reset by
+// a stale browser. Immutable submission packages use the Phase 1 archive.
+fn delivery_dir(uid: &str) -> PathBuf {
+    workspace_path().join("SubmissionDelivery").join(sha256_hex(uid.as_bytes()))
+}
+
+fn same_delivery_payload(a: &Value, b: &Value) -> bool {
+    let fields = ["ownerUid", "submittedByUid", "collectionId", "specimenFormType"];
+    fields.iter().all(|field| a["metadata"][*field] == b["metadata"][*field])
+        && a["payload"] == b["payload"]
+}
+
+fn valid_delivery(record: &Value, uid: &str) -> bool {
+    let submission = &record["submission"];
+    let metadata = &submission["metadata"];
+    let id = record["id"].as_str().unwrap_or("");
+    let valid_id = id.strip_prefix("SUB_NAIADD_").map(|hash| {
+        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }).unwrap_or(false);
+    record["uid"].as_str() == Some(uid)
+        && valid_id
+        && record["sessionId"].is_string()
+        && record["updatedAt"].is_string()
+        && record["nextAttemptAt"].is_number()
+        && record["attempts"].as_u64().is_some()
+        && submission["schemaVersion"] == 1
+        && metadata["submissionId"].as_str() == Some(id)
+        && metadata["ownerUid"].as_str() == Some(uid)
+        && metadata["submittedByUid"].as_str() == Some(uid)
+        && metadata["collectionId"].is_string()
+        && submission["payload"]["specimens"].is_array()
+        && matches!(record["state"].as_str(), Some("pending" | "blocked" | "confirmed"))
+        && (record["state"] != "confirmed" || (
+            record["confirmedAt"].is_string() &&
+            same_delivery_payload(submission, &record["remoteSubmission"])
+        ))
+}
+
+fn merge_delivery_record(old: &Value, incoming: &Value) -> std::io::Result<Value> {
+    if old["id"] != incoming["id"] || old["uid"] != incoming["uid"]
+        || !same_delivery_payload(&old["submission"], &incoming["submission"]) {
+        return Err(invalid_archive("Different queued survey for the same Collection ID"));
+    }
+    if old["state"] == "confirmed" ||
+        (incoming["state"] != "confirmed" && old["updatedAt"].as_str() >= incoming["updatedAt"].as_str()) {
+        return Ok(old.clone());
+    }
+    let mut next = incoming.clone();
+    next["submission"] = old["submission"].clone();
+    next["sessionId"] = old["sessionId"].clone();
+    Ok(next)
+}
+
+fn save_delivery_record(stream: TcpStream, request: &[u8]) {
+    let result = (|| -> std::io::Result<Value> {
+        let _guard = SURVEY_ARCHIVE_LOCK.lock().map_err(|_| invalid_archive("Archive lock failed"))?;
+        let incoming: Value = serde_json::from_slice(request_body(request))?;
+        let uid = incoming["uid"].as_str().ok_or_else(|| invalid_archive("Missing delivery user"))?;
+        if saved_workstation_uid().as_deref() != Some(uid) || !valid_delivery(&incoming, uid) {
+            return Err(invalid_archive("Invalid delivery or workstation owner mismatch"));
+        }
+        let submission = &incoming["submission"];
+        let metadata = &submission["metadata"];
+        archive_json(workspace_path().join("Submissions")
+            .join(archive_id(metadata, "ownerUid")?).join(archive_id(metadata, "submissionId")?), submission)?;
+        let path = delivery_dir(uid).join(format!("{}.json", archive_id(&incoming, "id")?));
+        let merged = if path.exists() {
+            let old = read_json(&path).ok_or_else(|| invalid_archive("Existing delivery record is unreadable"))?;
+            if !valid_delivery(&old, uid) { return Err(invalid_archive("Invalid existing delivery record")); }
+            merge_delivery_record(&old, &incoming)?
+        } else { incoming };
+        atomic_json_write(&path, &serde_json::to_vec_pretty(&merged)?)?;
+        Ok(merged)
+    })();
+    match result {
+        Ok(record) => write_json_response(stream, "HTTP/1.1 200 OK",
+            &serde_json::json!({"version":1,"record":record}).to_string()),
+        Err(error) => {
+            eprintln!("Delivery record backup failed: {error}");
+            write_json_response(stream, "HTTP/1.1 409 Conflict", r#"{"ok":false,"error":"Delivery record could not be saved"}"#);
+        }
+    }
+}
+
+fn serve_delivery_records(stream: TcpStream, url_path: &str) {
+    let result = (|| -> std::io::Result<Value> {
+        let uid = reqwest::Url::parse(&format!("http://127.0.0.1{url_path}")).ok()
+            .and_then(|url| url.query_pairs().find(|(key, _)| key == "uid").map(|(_, value)| value.into_owned()))
+            .filter(|uid| !uid.trim().is_empty() && uid.len() <= 1024)
+            .ok_or_else(|| invalid_archive("Missing delivery user"))?;
+        if saved_workstation_uid().as_deref() != Some(uid.as_str()) {
+            return Err(invalid_archive("Delivery user does not match workstation profile"));
+        }
+        let _guard = SURVEY_ARCHIVE_LOCK.lock().map_err(|_| invalid_archive("Archive lock failed"))?;
+        let dir = delivery_dir(&uid);
+        let mut records = Vec::new();
+        if dir.exists() {
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.extension().and_then(|v| v.to_str()) != Some("json") { continue; }
+                let record = read_json(&path).ok_or_else(|| invalid_archive("Unreadable delivery record"))?;
+                if !valid_delivery(&record, &uid) { return Err(invalid_archive("Invalid delivery record")); }
+                records.push(record);
+            }
+        }
+        Ok(serde_json::json!({"version":1,"uid":uid,"records":records}))
+    })();
+    match result {
+        Ok(body) => write_json_response(stream, "HTTP/1.1 200 OK", &body.to_string()),
+        Err(error) => {
+            eprintln!("Delivery record recovery failed: {error}");
+            write_json_response(stream, "HTTP/1.1 403 Forbidden", r#"{"ok":false,"error":"Delivery records unavailable"}"#);
         }
     }
 }
@@ -2033,13 +2181,21 @@ fn handle_client(mut stream: TcpStream) {
     let method = parts.next().unwrap_or_default();
     let url_path = parts.next().unwrap_or_default();
 
-    if (url_path == "/survey-state" || url_path.starts_with("/survey-state?") || url_path == "/submission-archive" || url_path == "/survey-archive-capabilities" || url_path == "/user-profile")
+    if (url_path == "/survey-state" || url_path.starts_with("/survey-state?") || url_path == "/submission-archive" || url_path == "/submission-delivery" || url_path.starts_with("/submission-delivery?") || url_path == "/survey-archive-capabilities" || url_path == "/user-profile")
         && !credential_request_allowed(&headers) {
         write_json_response(stream, "HTTP/1.1 403 Forbidden", r#"{"ok":false,"error":"Origin not allowed"}"#);
         return;
     }
     if method == "GET" && url_path == "/survey-archive-capabilities" {
         write_json_response(stream, "HTTP/1.1 200 OK", r#"{"ok":true,"archiveVersion":1}"#);
+        return;
+    }
+    if method == "PUT" && url_path == "/submission-delivery" {
+        save_delivery_record(stream, &request);
+        return;
+    }
+    if method == "GET" && url_path.starts_with("/submission-delivery?") {
+        serve_delivery_records(stream, url_path);
         return;
     }
     if method == "PUT" && url_path == "/submission-archive" {

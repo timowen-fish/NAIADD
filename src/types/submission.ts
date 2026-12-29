@@ -204,6 +204,7 @@ export type SubmissionBuildInput = {
   appVersion?: string;
   status?: SubmissionStatus;
   now?: Date;
+  submissionId?: string;
 };
 
 export type SubmissionBuildResult =
@@ -226,6 +227,8 @@ export type SubmitSurveyInput = {
 
 export type SubmitSurveySuccess = {
   ok: true;
+  delivery: "confirmed" | "pending";
+  deliveryMessage: string;
   submission: SurveySubmission;
   submissionId: string;
   warnings: SubmissionValidationIssue[];

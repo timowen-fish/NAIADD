@@ -1,11 +1,15 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { UserProfile } from "../types/user";
 import type {
   SubmissionProcessingState,
   SubmissionStatus,
   SurveySubmission,
 } from "../types/submission";
-import { listMySubmissions } from "../services/submissionService";
+import { loadSubmissionHistory, retrySubmissionDelivery, syncSubmissionDelivery } from "../services/submissionService";
+import { DELIVERY_CHANGED, listLocalDeliveries } from "../services/submissionDeliveryStore";
+import type { DeliveryRecord } from "../services/submissionDeliveryModel";
+import { hasPermission } from "../utils/permissions";
+import { downloadSurveyFile } from "../services/surveyFileService";
 import "../styles/SubmissionHistoryPage.css";
 
 type Props = {
@@ -129,15 +133,15 @@ function submissionMetrics(submission: SurveySubmission) {
     : [];
 
   const realRows = rows.filter((row) => {
-    const commonName = display(
-      firstValue(row, ["CommonName", "commonName"]),
+    const scientificName = display(
+      firstValue(row, ["ScientificName", "scientificName"]),
       "",
     );
 
-    return commonName !== "" && commonName !== "NoFish";
+    return scientificName !== "" && scientificName !== "No Specimen";
   });
 
-  const fishCount = realRows.reduce(
+  const specimenCount = realRows.reduce(
     (sum, row) =>
       sum +
       (numeric(firstValue(row, ["Quantity", "quantity"])) ?? 1),
@@ -148,7 +152,7 @@ function submissionMetrics(submission: SurveySubmission) {
     realRows
       .map((row) =>
         display(
-          firstValue(row, ["CommonName", "commonName"]),
+          firstValue(row, ["ScientificName", "scientificName"]),
           "",
         ),
       )
@@ -156,7 +160,7 @@ function submissionMetrics(submission: SurveySubmission) {
   ).size;
 
   return {
-    fishCount,
+    specimenCount,
     speciesCount,
   };
 }
@@ -215,8 +219,53 @@ export default function SubmissionHistoryPage({
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [message, setMessage] = useState("");
+  const [localQueue, setLocalQueue] = useState<DeliveryRecord[]>([]);
+  const [retrying, setRetrying] = useState("");
+  const [historyNote, setHistoryNote] = useState("");
+  const requestCounter = useRef(0);
+  const ownerRef = useRef(profile.uid);
+  ownerRef.current = profile.uid;
+
+  async function refreshLocalQueue(): Promise<void> {
+    try {
+      const queue = await listLocalDeliveries(profile.uid);
+      if (ownerRef.current === profile.uid) setLocalQueue(queue);
+    } catch (error) {
+      if (ownerRef.current === profile.uid) setMessage("Local queue could not be read: " + String(error));
+    }
+  }
+
+  function exportQueuedSurvey(record: DeliveryRecord): void {
+    try {
+      const submission = record.submission;
+      downloadSurveyFile({
+        id: record.sessionId,
+        collectionId: submission.metadata.collectionId,
+        ownerUid: record.uid,
+        currentStep: "review",
+        version: 1,
+        createdAt: submission.metadata.createdAt,
+        updatedAt: record.updatedAt,
+        specimenFormType: submission.metadata.specimenFormType,
+        ...submission.payload,
+      });
+    } catch (error) { setMessage("Unable to export queued survey: " + String(error)); }
+  }
+
+  async function retryDelivery(record: DeliveryRecord): Promise<void> {
+    setRetrying(record.id);
+    setMessage("");
+    try {
+      await retrySubmissionDelivery(profile, record.id);
+      await refreshLocalQueue();
+      await loadSubmissions(true);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally { setRetrying(""); }
+  }
 
   async function loadSubmissions(showRefresh = false): Promise<void> {
+    const request = ++requestCounter.current;
     if (showRefresh) {
       setRefreshing(true);
     } else {
@@ -226,7 +275,12 @@ export default function SubmissionHistoryPage({
     setMessage("");
 
     try {
-      const records = await listMySubmissions(profile.uid, 250);
+      const result = await loadSubmissionHistory(profile.uid);
+      if (request !== requestCounter.current || ownerRef.current !== profile.uid) return;
+      const records = result.records;
+      setHistoryNote(result.cached
+        ? (result.checkedAt ? "Offline / unverified: showing server history last checked " + formatDateTime(result.checkedAt) + " and saved delivery receipts." : "Server history is unavailable; showing saved delivery receipts only.")
+        : "Verified with Firestore at " + formatDateTime(result.checkedAt) + ".");
       setSubmissions(records);
 
       setSelected((current) => {
@@ -241,19 +295,45 @@ export default function SubmissionHistoryPage({
         );
       });
     } catch (error) {
+      if (request !== requestCounter.current || ownerRef.current !== profile.uid) return;
       setMessage(
         error instanceof Error
           ? error.message
           : "Submission history could not be loaded.",
       );
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (request === requestCounter.current && ownerRef.current === profile.uid) { setLoading(false); setRefreshing(false); }
     }
   }
 
   useEffect(() => {
+    setSubmissions([]);
+    setLocalQueue([]);
+    setSelected(null);
+    setHistoryNote("");
     void loadSubmissions();
+    void refreshLocalQueue();
+    const changed = (event: Event) => {
+      if ((event as CustomEvent).detail?.uid === profile.uid) {
+        void refreshLocalQueue();
+        if ((event as CustomEvent).detail?.state === "confirmed") void loadSubmissions(true);
+      }
+    };
+    const refresh = () => {
+      void refreshLocalQueue();
+      void loadSubmissions(true);
+    };
+    window.addEventListener(DELIVERY_CHANGED, changed);
+    window.addEventListener("online", refresh);
+    window.addEventListener("focus", refresh);
+    const timer = window.setInterval(refresh, 60_000);
+    return () => {
+      ++requestCounter.current;
+      window.removeEventListener(DELIVERY_CHANGED, changed);
+      window.removeEventListener("online", refresh);
+      window.removeEventListener("focus", refresh);
+      window.clearInterval(timer);
+    };
   }, [profile.uid]);
 
   const filtered = useMemo(() => {
@@ -328,12 +408,34 @@ export default function SubmissionHistoryPage({
           type="button"
           className="submission-history-refresh"
           disabled={refreshing}
-          onClick={() => void loadSubmissions(true)}
+          onClick={() => { void syncSubmissionDelivery(profile).then(refreshLocalQueue).catch(error => setMessage(String(error))); void loadSubmissions(true); }}
         >
           {refreshing ? "Refreshing…" : "↻ Refresh"}
         </button>
       </header>
 
+      <p role="status" className="submission-history-verification">{historyNote}</p>
+      {localQueue.some(r => r.state !== "confirmed") && (
+        <section className="submission-history-local-queue">
+          <h2>Local Delivery Queue</h2>
+          <p>These surveys have not been confirmed by the DBA server. They are not included in Total Submitted.</p>
+          {localQueue.filter(r => r.state !== "confirmed").map(record => (
+            <article key={record.id}>
+              <div>
+                <strong>{record.submission.metadata.collectionId}</strong>
+                <p>{record.state === "blocked" ? "Needs attention — retry manually" : "Awaiting confirmed delivery"}</p>
+                <small>{record.lastError ?? "Waiting for an online session."}</small>
+                <small>Attempts: {record.attempts} · Updated {formatDateTime(record.updatedAt)}</small>
+              </div>
+              <button type="button" className="submission-history-refresh" onClick={() => exportQueuedSurvey(record)}>Save Queued Survey File</button>
+              {hasPermission(profile.role, "submitDrafts") && <button type="button" className="submission-history-refresh"
+                disabled={!!retrying} onClick={() => void retryDelivery(record)}>
+                {retrying === record.id ? "Checking…" : "Retry Delivery"}
+              </button>}
+            </article>
+          ))}
+        </section>
+      )}
       <section className="submission-history-metrics">
         <MetricCard label="Total Submitted" value={summary.total} />
         <MetricCard label="Queued" value={summary.queued} />
@@ -366,6 +468,7 @@ export default function SubmissionHistoryPage({
           >
             <option value="All">All statuses</option>
             <option value="Queued">Queued</option>
+            <option value="Approved">Approved</option>
             <option value="Archived">Archived</option>
             <option value="Merged">Merged</option>
             <option value="Rejected">Rejected</option>
@@ -538,8 +641,8 @@ function SubmissionCard({
           )}
         />
         <CardValue
-          label="Fish"
-          value={String(metrics.fishCount)}
+          label="Specimens"
+          value={String(metrics.specimenCount)}
         />
         <CardValue
           label="Species"
@@ -681,8 +784,8 @@ function SubmissionDetailModal({
             mono
           />
           <DetailValue
-            label="Fish"
-            value={String(metrics.fishCount)}
+            label="Specimens"
+            value={String(metrics.specimenCount)}
           />
           <DetailValue
             label="Species"

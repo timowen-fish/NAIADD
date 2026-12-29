@@ -299,6 +299,32 @@ export default function DBAMergePortal({
     void loadQueue();
   }, []);
 
+  useEffect(() => {
+    if (actionBusy || publishing || openRecord || loading) return;
+    let stopped = false;
+    let refreshing = false;
+    const refresh = async () => {
+      if (refreshing || !navigator.onLine) return;
+      refreshing = true;
+      try {
+        const loaded = await listSubmissionQueue();
+        if (!stopped) setRecords(loaded);
+      } catch (error) {
+        if (!stopped) setMessage("DBA queue refresh could not be verified: " + errorMessage(error));
+      } finally { refreshing = false; }
+    };
+    const update = () => { void refresh(); };
+    window.addEventListener("focus", update);
+    window.addEventListener("online", update);
+    const timer = window.setInterval(update, 60_000);
+    return () => {
+      stopped = true;
+      window.removeEventListener("focus", update);
+      window.removeEventListener("online", update);
+      window.clearInterval(timer);
+    };
+  }, [actionBusy, publishing, openRecord, loading]);
+
   const filteredRecords = useMemo(() => {
     const search = searchText.trim().toLowerCase();
 
@@ -755,7 +781,7 @@ export default function DBAMergePortal({
           type="button"
           className="dba-refresh-button"
           onClick={() => void loadQueue()}
-          disabled={loading}
+          disabled={loading || actionBusy || publishing}
         >
           {loading ? "Refreshing…" : "Refresh Queue"}
         </button>

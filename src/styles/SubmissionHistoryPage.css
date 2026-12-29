@@ -611,3 +611,11 @@
     border-radius: 18px;
   }
 }
+
+.submission-history-verification { margin: 0.25rem 0 0.75rem; font-size: .9rem; }
+.submission-history-local-queue { border: 1px solid currentColor; border-radius: 12px; padding: 1rem; margin-bottom: 1rem; }
+.submission-history-local-queue h2 { margin: 0 0 .4rem; font-size: 1.15rem; }
+.submission-history-local-queue article { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; justify-content: space-between; padding: .8rem 0; border-top: 1px solid currentColor; }
+.submission-history-local-queue article div { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.submission-history-local-queue article p { margin: .3rem 0; }
+.submission-history-local-queue small { display: block; margin-bottom: .25rem; }
