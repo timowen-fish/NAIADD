@@ -26,3 +26,5 @@ dist-ssr
 offline-helper/target/
 offline-helper/node_modules/
 offline-helper/dist/
+
+offline-helper/naiadd-app/
