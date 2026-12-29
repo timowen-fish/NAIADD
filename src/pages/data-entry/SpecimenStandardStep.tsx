@@ -1,51 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import MusselModalStandard, {
-  type MusselStandardRow,
-} from "./MusselModal_Standard";
+import MusselModalStandard from "./MusselModal_Standard";
+import MusselBulkImport from "./MusselBulkImport";
+import {
+  hydrateMusselRuns, serializeMusselRuns, resizeMusselRuns, mergeImportedRuns,
+  rowFromDraft, isRealMussel, hasPassData, hasRunData, incompleteRows, pageBounds, PREVIEW_PAGE_SIZE,
+  type RunData, type MusselObservationTable, type MusselStandardRow,
+} from "../../services/musselEntryModel";
 import type { SpecimenFormType } from "../../types/surveySession";
 import "../../styles/SpecimenStandardStep.css";
 
-export type MusselObservationTable = {
-  SiteID?: string;
-  CustomRunName?: string;
-  RunN?: number;
-  Run_Number?: number;
-  RunEffort?: number | null;
-  SamplePass?: number;
-  BOVA?: string;
-  ScientificName?: string;
-  Condition?: string;
-  Quantity?: number | null;
-  Size?: string;
-  SexMaturity?: string;
-  QualAbundance?: string;
-  SpecimenNotes?: string;
-};
-
-type PassData = {
-  effort: number | null;
-  mussels: MusselStandardRow[];
-};
-
-type RunData = {
-  customRunName: string;
-  passes: PassData[];
-};
-
-type Props = {
+export type { MusselObservationTable } from "../../services/musselEntryModel";
+export type SpecimenStepProps = {
   processingType?: SpecimenFormType;
   siteID?: string;
   onBack: () => void;
-  onContinueToSaveDraft?: (rows: MusselObservationTable[]) => void;
+  onContinueToSaveDraft: (rows: MusselObservationTable[]) => Promise<void>;
+  onSpecimensChanged: (rows: MusselObservationTable[]) => Promise<void>;
   draftMusselRows?: MusselObservationTable[];
-};
-
-type FinalRow = MusselStandardRow & {
-  CustomRunName: string;
-  RunN: number;
-  Run_Number: number;
-  RunEffort: number | null;
-  SamplePass: number;
 };
 
 type ProcessingConfiguration = {
@@ -86,423 +57,168 @@ const PROCESSING_CONFIG: Record<
   },
 };
 
-function createEmptyMusselRow(): MusselStandardRow {
-  return {
-    BOVA: "",
-    ScientificName: "",
-    Quantity: null,
-    Size: "",
-    SexMaturity: "",
-    Condition: "",
-    QualAbundance: "",
-    SpecimenNotes: "",
-  };
-}
-
-function clamp(value: number, min: number, max: number) {
-  return Math.max(min, Math.min(max, value));
-}
-
-function passHasData(pass: PassData) {
-  return pass.mussels.some(
-    (row) => row.ScientificName.trim() !== "",
-  );
-}
-
-function buildDraftSignature(rows: MusselObservationTable[]) {
-  return JSON.stringify(
-    rows.map((row) => ({
-      CustomRunName: row.CustomRunName ?? "",
-      RunN: row.RunN ?? "",
-      Run_Number: row.Run_Number ?? "",
-      RunEffort: row.RunEffort ?? null,
-      SamplePass: row.SamplePass ?? "",
-      BOVA: row.BOVA ?? "",
-      ScientificName: row.ScientificName ?? "",
-      Condition: row.Condition ?? "",
-      Quantity: row.Quantity ?? null,
-      Size: row.Size ?? "",
-      SexMaturity: row.SexMaturity ?? "",
-      QualAbundance: row.QualAbundance ?? "",
-      SpecimenNotes: row.SpecimenNotes ?? "",
-    })),
-  );
-}
-
-function rowFromDraft(
-  row: MusselObservationTable,
-): MusselStandardRow {
-  return {
-    BOVA: String(row.BOVA || ""),
-    ScientificName: String(row.ScientificName || ""),
-    Condition: String(row.Condition || ""),
-    Quantity: row.Quantity ?? null,
-    Size: String(row.Size || ""),
-    SexMaturity: String(row.SexMaturity || ""),
-    QualAbundance: String(row.QualAbundance || ""),
-    SpecimenNotes: String(row.SpecimenNotes || ""),
-  };
-}
-
-function hydrateRunsFromDraftRows(
-  rows: MusselObservationTable[],
-): RunData[] {
-  if (!rows.length) {
-    return [
-      {
-        customRunName: "1",
-        passes: [{ effort: null, mussels: [] }],
-      },
-    ];
-  }
-
-  const runMap = new Map<
-    string,
-    Map<
-      number,
-      {
-        effort: number | null;
-        mussels: MusselStandardRow[];
-      }
-    >
-  >();
-
-  rows.forEach((row) => {
-    const scientificName = String(
-      row.ScientificName || "",
-    ).trim();
-
-    const runName = String(row.CustomRunName || "1");
-    const rawPass = Number(row.SamplePass || 1);
-    const passNumber = Number.isFinite(rawPass)
-      ? Math.max(1, rawPass)
-      : 1;
-
-    if (!runMap.has(runName)) {
-      runMap.set(runName, new Map());
-    }
-
-    const passMap = runMap.get(runName)!;
-
-    if (!passMap.has(passNumber)) {
-      passMap.set(passNumber, {
-        effort:
-          typeof row.RunEffort === "number" &&
-          Number.isFinite(row.RunEffort)
-            ? row.RunEffort
-            : null,
-        mussels: [],
-      });
-    }
-
-    if (
-      scientificName &&
-      scientificName !== "No Specimen" &&
-      scientificName !== "NoFish"
-    ) {
-      passMap
-        .get(passNumber)!
-        .mussels.push(rowFromDraft(row));
-    }
-  });
-
-  if (!runMap.size) {
-    return [
-      {
-        customRunName: "1",
-        passes: [{ effort: null, mussels: [] }],
-      },
-    ];
-  }
-
-  return Array.from(runMap.entries()).map(
-    ([customRunName, passMap]) => {
-      const maxPass = Math.max(
-        ...Array.from(passMap.keys()),
-        1,
-      );
-
-      return {
-        customRunName,
-        passes: Array.from(
-          { length: maxPass },
-          (_, index) => ({
-            effort:
-              passMap.get(index + 1)?.effort ?? null,
-            mussels:
-              passMap.get(index + 1)?.mussels || [],
-          }),
-        ),
-      };
-    },
-  );
-}
-
 export default function SpecimenStandardStep({
   processingType = "standard_mussel",
   siteID,
   onBack,
   onContinueToSaveDraft,
+  onSpecimensChanged,
   draftMusselRows = [],
-}: Props) {
-  const processingConfig =
-    PROCESSING_CONFIG[processingType];
+}: SpecimenStepProps) {
+  const processingConfig = PROCESSING_CONFIG[processingType];
+  // Workflow keys this editor by survey ID and processing method.
+  // Hydrate once instead of re-parsing / stringifying our own autosaves.
+  const [runs, setRuns] = useState<RunData[]>(() => hydrateMusselRuns(draftMusselRows));
+  const runsRef = useRef(runs);
+  const restoredDraft = useRef(draftMusselRows.length > 0);
+  const [modal, setModal] = useState<{ run: number; pass: number } | null>(null);
+  const [previewPage, setPreviewPage] = useState(0);
+  const [saveState, setSaveState] = useState("Saved passes and imported rows are retained in the draft.");
+  const [saveError, setSaveError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const pending = useRef(0);
+  const metadataDirty = useRef(false);
+  const persistRef = useRef(onSpecimensChanged);
+  persistRef.current = onSpecimensChanged;
+  const metadataTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const runsCount = runs.length;
+  const passesCount = runs.reduce((max, run) => Math.max(max, run.passes.length), 1);
 
-  const [runsCount, setRunsCount] = useState(1);
-  const [passesCount, setPassesCount] = useState(1);
-  const [runs, setRuns] = useState<RunData[]>([
-    {
-      customRunName: "1",
-      passes: [{ effort: null, mussels: [] }],
-    },
-  ]);
-
-  const [modalOpen, setModalOpen] = useState(false);
-  const [activeRun, setActiveRun] = useState(0);
-  const [activePass, setActivePass] = useState(0);
-  const [modalRows, setModalRows] = useState<
-    MusselStandardRow[]
-  >([]);
-
-  const hydratedDraftSignatureRef = useRef("");
-
+  function updateRuns(next: RunData[]) {
+    runsRef.current = next;
+    setRuns(next);
+  }
+  async function checkpoint(next: RunData[]) {
+    if (metadataTimer.current) { clearTimeout(metadataTimer.current); metadataTimer.current = null; }
+    const token = ++pending.current;
+    metadataDirty.current = false;
+    setSaving(true);
+    setSaveError("");
+    setSaveState("Saving specimen draft…");
+    try {
+      await persistRef.current(serializeMusselRuns(next, siteID));
+      if (token === pending.current && !metadataDirty.current) setSaveState("Specimen draft saved on this device.");
+    } catch (error) {
+      if (token === pending.current) {
+        metadataDirty.current = true;
+        setSaveError(error instanceof Error ? error.message : "Unable to verify specimen draft storage.");
+        setSaveState("Draft save not verified.");
+      }
+      throw error;
+    } finally { if (token === pending.current) setSaving(false); }
+  }
+  function saveCurrent() { void checkpoint(runsRef.current).catch(() => undefined); }
   useEffect(() => {
-    if (!draftMusselRows.length) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      if (metadataDirty.current) { event.preventDefault(); event.returnValue = ""; }
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => {
+      window.removeEventListener("beforeunload", warn);
+      if (metadataTimer.current) clearTimeout(metadataTimer.current);
+    };
+  }, []);
 
-    const signature =
-      buildDraftSignature(draftMusselRows);
+  function editMetadata(next: RunData[]) {
+    updateRuns(next);
+    metadataDirty.current = true;
+    setSaveState("Unsaved sample details…");
+    if (metadataTimer.current) clearTimeout(metadataTimer.current);
+    metadataTimer.current = setTimeout(saveCurrent, 450);
+  }
+  function flushMetadata() {
+    if (metadataDirty.current) saveCurrent();
+  }
 
-    if (
-      signature === hydratedDraftSignatureRef.current
-    ) {
-      return;
+  function syncStructure(newRuns: number, newPasses: number) {
+    const safeRuns = Math.max(1, Math.min(Math.max(20, runsCount), newRuns));
+    const safePasses = Math.max(1, Math.min(Math.max(20, passesCount), newPasses));
+    const current = runsRef.current;
+    const reducePasses = safePasses < passesCount;
+    if (current.some((run, index) => (
+      index >= safeRuns ? run.passes.some(hasPassData) || run.customRunName !== String(run.runNumber)
+      : reducePasses && run.passes.slice(safePasses).some(hasPassData)
+    )) && !window.confirm("Reducing the number of groups or passes removes their saved observations and effort. Continue? Earlier saved drafts remain archived.")) return;
+    const next = resizeMusselRuns(current, safeRuns, safePasses, safePasses !== passesCount);
+    updateRuns(next);
+    saveCurrent();
+  }
+
+  function openModal(runIndex: number, passIndex: number) {
+    flushMetadata();
+    setModal({ run: runIndex, pass: passIndex });
+  }
+
+  async function saveModal(rows: MusselStandardRow[]) {
+    if (!modal) return;
+    const next = runsRef.current.map((run, runIndex) => runIndex !== modal.run ? run : ({
+      ...run,
+      passes: run.passes.map((pass, passIndex) => passIndex === modal.pass ? { ...pass, mussels: rows } : pass),
+    }));
+    // Do not close or replace the saved editor copy until IndexedDB commits.
+    await checkpoint(next);
+    updateRuns(next);
+    setModal(null);
+  }
+
+  async function applyImport(rows: MusselObservationTable[], mode: "append" | "replace") {
+    const imported = hydrateMusselRuns(rows);
+    const next = mode === "replace" ? imported : mergeImportedRuns(runsRef.current, imported);
+    if (next.length > 20 || next.some(run => run.passes.length > 20)) {
+      throw new Error("Import exceeds the current NAIADD limit of 20 sample groups or 20 passes per group.");
     }
-
-    const hydrated =
-      hydrateRunsFromDraftRows(draftMusselRows);
-
-    setRuns(hydrated);
-    setRunsCount(hydrated.length);
-    setPassesCount(
-      Math.max(
-        ...hydrated.map((run) => run.passes.length),
-        1,
-      ),
-    );
-
-    hydratedDraftSignatureRef.current = signature;
-  }, [draftMusselRows]);
-
-  function reductionWouldClearData(
-    newRuns: number,
-    newPasses: number,
-  ) {
-    return runs.some((run, runIndex) => {
-      if (runIndex >= newRuns) {
-        return run.passes.some(passHasData);
-      }
-
-      return run.passes.some((pass, passIndex) => {
-        return (
-          passIndex >= newPasses && passHasData(pass)
-        );
-      });
-    });
+    // Imported packages are committed once, atomically from the workflow's
+    // point of view. A failed save retains the import preview for retry.
+    setApplying(true);
+    try {
+      await checkpoint(next);
+      updateRuns(next);
+      setPreviewPage(0);
+    } finally { setApplying(false); }
   }
 
-  function syncStructure(
-    newRuns: number,
-    newPasses: number,
-  ) {
-    const safeRuns = clamp(newRuns, 1, 20);
-    const safePasses = clamp(newPasses, 1, 20);
-
-    if (
-      (safeRuns < runsCount ||
-        safePasses < passesCount) &&
-      reductionWouldClearData(safeRuns, safePasses) &&
-      !window.confirm(
-        "Reducing the number of groups or passes will remove saved mussel observations. Continue?",
-      )
-    ) {
-      return false;
-    }
-
-    setRuns((current) => {
-      const updated = current.map((run) => ({
-        ...run,
-        passes: run.passes.map((pass) => ({
-          ...pass,
-          mussels: pass.mussels.map((row) => ({
-            ...row,
-          })),
-        })),
-      }));
-
-      while (updated.length < safeRuns) {
-        updated.push({
-          customRunName: String(updated.length + 1),
-          passes: Array.from(
-            { length: safePasses },
-            () => ({
-              effort: null,
-              mussels: [],
-            }),
-          ),
-        });
-      }
-
-      updated.length = safeRuns;
-
-      updated.forEach((run) => {
-        while (run.passes.length < safePasses) {
-          run.passes.push({
-            effort: null,
-            mussels: [],
-          });
-        }
-
-        run.passes.length = safePasses;
-      });
-
-      return updated;
-    });
-
-    setRunsCount(safeRuns);
-    setPassesCount(safePasses);
-    return true;
+  async function continueToReview() {
+    if (metadataTimer.current) { clearTimeout(metadataTimer.current); metadataTimer.current = null; }
+    try {
+      setSaveError("");
+      setSaving(true);
+      await onContinueToSaveDraft(serializeMusselRuns(runsRef.current, siteID));
+      metadataDirty.current = false;
+    } catch (error) {
+      metadataDirty.current = true;
+      setSaveError(error instanceof Error ? error.message : "Unable to save specimen draft.");
+    } finally { setSaving(false); }
   }
 
-  function openModal(
-    runIndex: number,
-    passIndex: number,
-  ) {
-    const existing =
-      runs[runIndex].passes[passIndex].mussels;
-
-    setActiveRun(runIndex);
-    setActivePass(passIndex);
-    setModalRows(
-      existing.length
-        ? existing.map((row) => ({ ...row }))
-        : [createEmptyMusselRow()],
-    );
-    setModalOpen(true);
+  async function backToMethods() {
+    try {
+      if (metadataDirty.current || hasRunData(runsRef.current)) await checkpoint(runsRef.current);
+      onBack();
+    } catch { /* keep the editor open; checkpoint displays storage errors */ }
   }
 
-  function saveModal() {
-    const cleaned = modalRows.filter(
-      (row) => row.ScientificName.trim() !== "",
-    );
-
-    setRuns((current) =>
-      current.map((run, runIndex) => {
-        if (runIndex !== activeRun) return run;
-
-        return {
-          ...run,
-          passes: run.passes.map(
-            (pass, passIndex) =>
-              passIndex === activePass
-                ? { ...pass, mussels: cleaned }
-                : pass,
-          ),
-        };
-      }),
-    );
-
-    setModalOpen(false);
-  }
-
-  const finalRows = useMemo<FinalRow[]>(() => {
-    const output: FinalRow[] = [];
-
-    runs.forEach((run, runIndex) => {
-      run.passes.forEach((pass, passIndex) => {
-        if (!pass.mussels.length) {
-          output.push({
-            CustomRunName: run.customRunName,
-            RunN: runIndex + 1,
-            Run_Number: runIndex + 1,
-            RunEffort: pass.effort,
-            SamplePass: passIndex + 1,
-            ...createEmptyMusselRow(),
-            ScientificName: "No Specimen",
-            Quantity: 0,
-          });
-          return;
-        }
-
-        pass.mussels.forEach((row) => {
-          output.push({
-            CustomRunName: run.customRunName,
-            RunN: runIndex + 1,
-            Run_Number: runIndex + 1,
-            RunEffort: pass.effort,
-            SamplePass: passIndex + 1,
-            ...row,
-          });
-        });
-      });
-    });
-
-    return output;
-  }, [runs]);
-
-  const musselObservationTable =
-    useMemo<MusselObservationTable[]>(
-      () =>
-        finalRows.map((row) => ({
-          SiteID: siteID,
-          CustomRunName: row.CustomRunName,
-          RunN: row.RunN,
-          Run_Number: row.Run_Number,
-          RunEffort: row.RunEffort,
-          SamplePass: row.SamplePass,
-          BOVA: row.BOVA,
-          ScientificName: row.ScientificName,
-          Condition: row.Condition,
-          Quantity: row.Quantity,
-          Size: row.Size,
-          SexMaturity: row.SexMaturity,
-          QualAbundance: row.QualAbundance,
-          SpecimenNotes: row.SpecimenNotes,
-        })),
-      [finalRows, siteID],
-    );
-
-  const realRows = finalRows.filter(
-    (row) =>
-      row.ScientificName &&
-      row.ScientificName !== "No Specimen",
-  );
-
+  const finalRows = useMemo(() => serializeMusselRuns(runs, siteID), [runs, siteID]);
+  const realRows = useMemo(() => finalRows.filter(row => isRealMussel(rowFromDraft(row))), [finalRows]);
+  const missingNames = useMemo(() => incompleteRows(finalRows.map(rowFromDraft)), [finalRows]);
+  const totalQuantity = useMemo(() => realRows.reduce((sum, row) => sum + Number(row.Quantity || 0), 0), [realRows]);
   const speciesSummary = useMemo(() => {
     const summary = new Map<string, number>();
-
-    realRows.forEach((row) => {
-      const name = row.ScientificName;
-      summary.set(
-        name,
-        (summary.get(name) || 0) +
-          Number(row.Quantity || 0),
-      );
-    });
-
-    return Array.from(summary.entries())
-      .map(([ScientificName, Quantity]) => ({
-        ScientificName,
-        Quantity,
-      }))
-      .sort((a, b) => b.Quantity - a.Quantity);
+    for (const row of realRows) {
+      const name = row.ScientificName ?? "";
+      summary.set(name, (summary.get(name) ?? 0) + Number(row.Quantity || 0));
+    }
+    return [...summary.entries()].map(([ScientificName, Quantity]) => ({ ScientificName, Quantity })).sort((a,b) => b.Quantity - a.Quantity);
   }, [realRows]);
+  const preview = pageBounds(finalRows.length, previewPage, PREVIEW_PAGE_SIZE);
 
   return (
     <main className="app specimenStandardStep">
       <button
         type="button"
         className="backButton"
-        onClick={onBack}
+        disabled={saving}
+        onClick={() => void backToMethods()}
       >
         ← Back
       </button>
@@ -521,7 +237,7 @@ export default function SpecimenStandardStep({
       </section>
 
       <section className="sampleControlCard">
-        {draftMusselRows.length > 0 && (
+        {restoredDraft.current && (
           <div className="importedDraftNotice">
             <strong>Draft mussel data loaded.</strong>{" "}
             Existing observations were imported from the
@@ -546,6 +262,7 @@ export default function SpecimenStandardStep({
             <div className="counterControls">
               <button
                 type="button"
+                disabled={saving}
                 onClick={() =>
                   syncStructure(
                     runsCount - 1,
@@ -558,6 +275,7 @@ export default function SpecimenStandardStep({
               <strong>{runsCount}</strong>
               <button
                 type="button"
+                disabled={saving}
                 onClick={() =>
                   syncStructure(
                     runsCount + 1,
@@ -578,6 +296,7 @@ export default function SpecimenStandardStep({
             <div className="counterControls">
               <button
                 type="button"
+                disabled={saving}
                 onClick={() =>
                   syncStructure(
                     runsCount,
@@ -590,6 +309,7 @@ export default function SpecimenStandardStep({
               <strong>{passesCount}</strong>
               <button
                 type="button"
+                disabled={saving}
                 onClick={() =>
                   syncStructure(
                     runsCount,
@@ -604,6 +324,12 @@ export default function SpecimenStandardStep({
         </div>
       </section>
 
+      <div className="musselDraftStatus" role="status">
+        <span>{saveState}</span>
+        <button type="button" className="musselImportButton" disabled={saving} onClick={saveCurrent}>Save Specimen Draft</button>
+      </div>
+      {saveError && <p role="alert" className="musselEntryError">{saveError}</p>}
+      <MusselBulkImport siteID={siteID} onApply={applyImport} disabled={saving || !!modal} />
       <section className="runsShell">
         <div className="sectionTitleBlock">
           <h2>
@@ -627,7 +353,7 @@ export default function SpecimenStandardStep({
                 <div className="runGroupTitle">
                   <span className="runBadge">
                     {processingConfig.sampleGroupLabel}{" "}
-                    {runIndex + 1}
+                    {run.runNumber}
                   </span>
                 </div>
 
@@ -635,19 +361,12 @@ export default function SpecimenStandardStep({
                   {processingConfig.sampleGroupLabel} Name
                   <input
                     value={run.customRunName}
-                    onChange={(event) => {
+                    disabled={applying}
+                    onChange={event => {
                       const value = event.target.value;
-                      setRuns((current) =>
-                        current.map((existing, index) =>
-                          index === runIndex
-                            ? {
-                                ...existing,
-                                customRunName: value,
-                              }
-                            : existing,
-                        ),
-                      );
+                      editMetadata(runsRef.current.map((existing, index) => index === runIndex ? { ...existing, customRunName: value } : existing));
                     }}
+                    onBlur={flushMetadata}
                   />
                 </label>
               </div>
@@ -664,7 +383,7 @@ export default function SpecimenStandardStep({
                           {
                             processingConfig.subsampleLabel
                           }{" "}
-                          {passIndex + 1}
+                          {pass.passNumber}
                         </h3>
                         <span
                           className={
@@ -687,54 +406,23 @@ export default function SpecimenStandardStep({
                           inputMode="decimal"
                           placeholder="Optional"
                           value={pass.effort ?? ""}
-                          onChange={(event) => {
-                            const value =
-                              event.target.value === ""
-                                ? null
-                                : Number(
-                                    event.target.value,
-                                  );
-
-                            setRuns((current) =>
-                              current.map(
-                                (
-                                  existingRun,
-                                  existingRunIndex,
-                                ) => {
-                                  if (
-                                    existingRunIndex !==
-                                    runIndex
-                                  ) {
-                                    return existingRun;
-                                  }
-
-                                  return {
-                                    ...existingRun,
-                                    passes:
-                                      existingRun.passes.map(
-                                        (
-                                          existingPass,
-                                          existingPassIndex,
-                                        ) =>
-                                          existingPassIndex ===
-                                          passIndex
-                                            ? {
-                                                ...existingPass,
-                                                effort: value,
-                                              }
-                                            : existingPass,
-                                      ),
-                                  };
-                                },
-                              ),
-                            );
+                          disabled={applying}
+                          onChange={event => {
+                            const parsed = Number(event.target.value);
+                            const value = event.target.value === "" || !Number.isFinite(parsed) ? null : parsed;
+                            editMetadata(runsRef.current.map((existing, index) => index !== runIndex ? existing : {
+                              ...existing,
+                              passes: existing.passes.map((p, i) => i === passIndex ? { ...p, effort: value } : p),
+                            }));
                           }}
+                          onBlur={flushMetadata}
                         />
                       </label>
 
                       <button
                         type="button"
                         className="modernAddMusselButton"
+                        disabled={saving}
                         onClick={() =>
                           openModal(runIndex, passIndex)
                         }
@@ -763,11 +451,7 @@ export default function SpecimenStandardStep({
           <div className="summaryCard">
             <span>Total Quantity</span>
             <strong>
-              {realRows.reduce(
-                (sum, row) =>
-                  sum + Number(row.Quantity || 0),
-                0,
-              )}
+              {totalQuantity}
             </strong>
           </div>
 
@@ -794,6 +478,12 @@ export default function SpecimenStandardStep({
           )}
         </div>
 
+        {missingNames > 0 && <p role="alert" className="musselEntryWarning">{missingNames} row(s) are missing a Scientific Name. They remain in the saved draft; complete these before submitting.</p>}
+        <div className="musselPreviewPager">
+          <span>Rows {preview.end ? preview.start + 1 : 0}–{preview.end} of {finalRows.length.toLocaleString()}</span>
+          <button type="button" className="musselImportButton" disabled={preview.page === 0} onClick={() => setPreviewPage(preview.page - 1)}>Previous</button>
+          <button type="button" className="musselImportButton" disabled={preview.page + 1 >= preview.pageCount} onClick={() => setPreviewPage(preview.page + 1)}>Next</button>
+        </div>
         <div className="finalTableWrap">
           <table>
             <thead>
@@ -813,8 +503,8 @@ export default function SpecimenStandardStep({
             </thead>
 
             <tbody>
-              {finalRows.map((row, index) => (
-                <tr key={index}>
+              {finalRows.slice(preview.start, preview.end).map((row, index) => (
+                <tr key={preview.start + index}>
                   <td>{siteID || ""}</td>
                   <td>{row.CustomRunName}</td>
                   <td>{row.SamplePass}</td>
@@ -837,24 +527,23 @@ export default function SpecimenStandardStep({
         <button
           type="button"
           className="modernAddMusselButton"
-          onClick={() =>
-            onContinueToSaveDraft?.(
-              musselObservationTable,
-            )
-          }
+          disabled={saving}
+          onClick={() => void continueToReview()}
         >
           Continue to Save Draft
         </button>
       </section>
 
-      {modalOpen && (
+      {modal && (
         <MusselModalStandard
-          activeRun={activeRun}
-          activePass={activePass}
-          rows={modalRows}
-          onRowsChange={setModalRows}
+          key={`${modal.run}:${modal.pass}`}
+          runNumber={runs[modal.run].runNumber}
+          passNumber={runs[modal.run].passes[modal.pass].passNumber}
+          groupLabel={processingConfig.sampleGroupLabel}
+          passLabel={processingConfig.subsampleLabel}
+          initialRows={runs[modal.run].passes[modal.pass].mussels}
           onSave={saveModal}
-          onClose={() => setModalOpen(false)}
+          onClose={() => setModal(null)}
         />
       )}
     </main>

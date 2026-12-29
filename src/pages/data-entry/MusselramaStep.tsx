@@ -1,13 +1,6 @@
-import SpecimenStandardStep, {
-  type MusselObservationTable,
-} from "./SpecimenStandardStep";
+import SpecimenStandardStep, { type SpecimenStepProps } from "./SpecimenStandardStep";
 
-type Props = {
-  siteID?: string;
-  onBack: () => void;
-  onContinueToSaveDraft?: (rows: MusselObservationTable[]) => void;
-  draftMusselRows?: MusselObservationTable[];
-};
+type Props = Omit<SpecimenStepProps, "processingType">;
 
 export default function MusselramaStep(props: Props) {
   return <SpecimenStandardStep {...props} processingType="musselrama" />;

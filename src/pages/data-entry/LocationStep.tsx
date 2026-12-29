@@ -31,6 +31,7 @@ export default function LocationStep({
   if (view === "existing") {
     return (
       <ExistingSiteStep
+        uid={profile.uid}
         onBack={() => setView("menu")}
         savedLocation={
           savedLocation?.EntryMode === "existing"

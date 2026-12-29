@@ -1,3 +1,4 @@
+import { syncSnapshotIfNeeded, restoreSnapshotFromHelper } from "./services/snapshotService";
 import { useEffect, useRef, useState } from "react";
 import { onAuthStateChanged, type User } from "firebase/auth";
 import AppRouteRenderer from "./app/AppRouteRenderer";
@@ -170,6 +171,29 @@ export default function App() {
       window.clearInterval(interval);
     };
   }, []);
+
+  useEffect(() => {
+    if (!userProfile?.active) return;
+    let lastHelperCheck=0;
+    let lastServerCheck=Date.now(); // login already runs synchronizeUserState
+    const refresh = (reconnected=false) => {
+      const now=Date.now();
+      if(!reconnected && now-lastHelperCheck<15_000)return;
+      lastHelperCheck=now;
+      void (async()=>{
+        await restoreSnapshotFromHelper();
+        if(navigator.onLine && auth.currentUser?.uid===userProfile.uid && (reconnected || now-lastServerCheck>=180_000)){
+          lastServerCheck=now;
+          await syncSnapshotIfNeeded();
+        }
+      })().catch(error=>console.warn("Production refresh deferred:",error));
+    };
+    const online=()=>refresh(true);
+    const focus=()=>refresh(false);
+    window.addEventListener("online",online);
+    window.addEventListener("focus",focus);
+    return ()=>{window.removeEventListener("online",online);window.removeEventListener("focus",focus);};
+  },[userProfile]);
 
   useEffect(() => {
     let unsubscribe: (() => void) | null = null;

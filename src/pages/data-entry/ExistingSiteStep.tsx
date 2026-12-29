@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CircleMarker,
   GeoJSON,
@@ -12,14 +12,17 @@ import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 
 import type { LocationRecord } from "../../types/location";
-import { saveCurrentLocation } from "../../services/siteService";
-import { readSnapshotRows } from "../../services/snapshotService";
+import { getSiteIndex, saveCurrentLocation } from "../../services/siteService";
+import { useProductionRevision } from "../../hooks/useProductionRevision";
+import { WORKFLOW_SESSION_EVENT } from "../../services/surveySessionService";
+import { DELIVERY_CHANGED } from "../../services/submissionDeliveryStore";
 
 import "../../styles/ExistingSiteStep.css";
 
 type LocationTable = LocationRecord & Record<string, unknown>;
 
 type ExistingSiteStepProps = {
+  uid: string;
   onBack: () => void;
   savedLocation?: LocationRecord | null;
   onLocationSaved: (locationTable: LocationRecord) => void;
@@ -36,7 +39,7 @@ type SiteRecord = LocationTable & {
   County?: string;
   DownstreamLat: number;
   DownstreamLong: number;
-  DraftSource?: "snapshot" | "draft" | "pending" | "fallback";
+  DraftSource?: "snapshot" | "registered" | "draft" | "pending" | "fallback";
   PendingSourceFileId?: string;
   PendingSourceFileName?: string;
 };
@@ -200,409 +203,11 @@ function isCountySearchResult(result: NominatimLocationResult) {
   );
 }
 
-const SITES_CACHE_KEY = "naiadd_existing_sites_cache_v1";
-const SITES_CACHE_TIME_KEY = "naiadd_existing_sites_cached_at_v1";
-const SITES_CACHE_VERSION = 1;
-
-type CachedSitesPackage = {
-  version: number;
-  cachedAt: string;
-  sites: LocationTable[];
-};
-
-const SNAPSHOT_SITE_COLUMNS = [
-  "SiteID",
-  "SiteID_AccessDB",
-  "SiteID_Previous",
-  "SiteName",
-  "Waterbody",
-  "County",
-  "State",
-  "RiverBasin",
-  "HUC7",
-  "PhysiographicProvince",
-  "RoadName",
-  "RoadNumber",
-  "LocDescription",
-  "LatitudeDD",
-  "LongitudeDD",
-  "DownstreamLat",
-  "DownstreamLong",
-  "UpstreamLat",
-  "UpstreamLong",
-
-  // Read-only migration aliases supported when older rows remain in the
-  // unified snapshot. These are normalized into NAIADD fields below and are
-  // never written back to the current-location cache.
-  "Site_Id",
-  "siteID",
-  "siteId",
-  "Site_Name",
-  "Locality",
-  "Station",
-  "StationName",
-  "Stream",
-  "WaterbodyName",
-  "CountyName",
-  "LocationDesc",
-  "LocationDescription",
-  "Description",
-  "DownstreamLatitude",
-  "DownstreamLongitude",
-  "UpstreamLatitude",
-  "UpstreamLongitude",
-  "Latitude",
-  "Longitude",
-  "Lat",
-  "Long",
-  "Lng",
-  "Lat_Decimal_Degree",
-  "Long_Decimal_Degree",
-  "Y",
-  "X",
-] as const;
-
-function loadCachedSitesData(): LocationTable[] | null {
-  try {
-    const raw = localStorage.getItem(SITES_CACHE_KEY);
-    if (!raw) return null;
-
-    const parsed = JSON.parse(raw) as Partial<CachedSitesPackage>;
-
-    if (
-      parsed?.version !== SITES_CACHE_VERSION ||
-      !Array.isArray(parsed.sites)
-    ) {
-      return null;
-    }
-
-    return parsed.sites as LocationTable[];
-  } catch {
-    return null;
-  }
-}
-
-function cacheSitesData(data: LocationTable[]) {
-  try {
-    const cachedAt = new Date().toISOString();
-    const payload: CachedSitesPackage = {
-      version: SITES_CACHE_VERSION,
-      cachedAt,
-      sites: data,
-    };
-
-    localStorage.setItem(SITES_CACHE_KEY, JSON.stringify(payload));
-    localStorage.setItem(SITES_CACHE_TIME_KEY, cachedAt);
-  } catch (error) {
-    console.warn("Unable to cache existing site data:", error);
-  }
-}
-
-function getCachedSitesTime(): string {
-  const raw = localStorage.getItem(SITES_CACHE_TIME_KEY);
-  if (!raw) return "";
-
-  const parsed = new Date(raw);
-  if (Number.isNaN(parsed.getTime())) return raw;
-
-  return parsed.toLocaleString();
-}
-
-function asString(value: unknown): string {
-  if (value === null || value === undefined) return "";
-  return String(value);
-}
-
+function asString(value: unknown): string { return value==null?"":String(value); }
 function asNumber(value: unknown): number {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : NaN;
+  if (value === null || value === undefined || String(value).trim()==="") return NaN;
+  const n=Number(value); return Number.isFinite(n)?n:NaN;
 }
-
-function deriveSitesFromSnapshotRows(
-  rows: Record<string, unknown>[],
-): LocationTable[] {
-  const bySiteId = new Map<string, LocationTable>();
-
-  const siteIdKeys = [
-    "SiteID",
-    "Site_Id",
-    "siteID",
-    "siteId",
-    "savedSiteID",
-    "NewSiteID",
-  ];
-  const siteNameKeys = [
-    "SiteName",
-    "Site_Name",
-    "siteName",
-    "savedSiteName",
-    "Locality",
-    "Station",
-    "StationName",
-    "LocationName",
-    "locationName",
-  ];
-  const waterbodyKeys = [
-    "Waterbody",
-    "waterbody",
-    "Stream",
-    "stream",
-    "WaterbodyName",
-    "waterbodyName",
-  ];
-  const countyKeys = ["County", "county", "CountyName"];
-  const stateKeys = ["State", "state"];
-  const riverBasinKeys = ["RiverBasin", "riverBasin", "Basin"];
-  const huc7Keys = ["HUC7", "huc7", "HUC8", "huc8"];
-  const provinceKeys = [
-    "PhysiographicProvince",
-    "physiographicProvince",
-    "Province",
-  ];
-  const roadNameKeys = ["RoadName", "roadName"];
-  const roadNumberKeys = ["RoadNumber", "roadNumber"];
-  const locationDescKeys = [
-    "LocDescription",
-    "locDescription",
-    "LocationDesc",
-    "locationDesc",
-    "LocationDescription",
-    "locationDescription",
-    "Description",
-  ];
-  const downstreamLatKeys = [
-    "DownstreamLat",
-    "downstreamLat",
-    "DownstreamLatitude",
-    "downstreamLatitude",
-    "LatitudeDD",
-    "latitudeDD",
-    "Latitude",
-    "latitude",
-    "Lat",
-    "lat",
-    "Lat_Decimal_Degree",
-    "Y",
-    "y",
-  ];
-  const downstreamLongKeys = [
-    "DownstreamLong",
-    "downstreamLong",
-    "DownstreamLongitude",
-    "downstreamLongitude",
-    "LongitudeDD",
-    "longitudeDD",
-    "Longitude",
-    "longitude",
-    "Long",
-    "long",
-    "Lng",
-    "lng",
-    "Long_Decimal_Degree",
-    "X",
-    "x",
-  ];
-  const upstreamLatKeys = [
-    "UpstreamLat",
-    "upstreamLat",
-    "UpstreamLatitude",
-    "upstreamLatitude",
-  ];
-  const upstreamLongKeys = [
-    "UpstreamLong",
-    "upstreamLong",
-    "UpstreamLongitude",
-    "upstreamLongitude",
-  ];
-
-  rows.forEach((row) => {
-    const waterbody = getObjectString(row, waterbodyKeys);
-    const rawSiteId = getObjectString(row, siteIdKeys);
-    const siteName =
-      getObjectString(row, siteNameKeys) || waterbody || rawSiteId;
-    const county = getObjectString(row, countyKeys);
-    const state = getObjectString(row, stateKeys);
-    const riverBasin = getObjectString(row, riverBasinKeys);
-    const huc7 = getObjectString(row, huc7Keys);
-    const physiographicProvince = getObjectString(row, provinceKeys);
-    const roadName = getObjectString(row, roadNameKeys);
-    const roadNumber = getObjectString(row, roadNumberKeys);
-    const locDescription = getObjectString(row, locationDescKeys);
-    const downstreamLat = getObjectNumber(row, downstreamLatKeys);
-    const downstreamLong = getObjectNumber(row, downstreamLongKeys);
-
-    if (
-      !Number.isFinite(downstreamLat) ||
-      !Number.isFinite(downstreamLong) ||
-      downstreamLat < 36.4 ||
-      downstreamLat > 39.6 ||
-      downstreamLong < -83.8 ||
-      downstreamLong > -75.0
-    ) {
-      return;
-    }
-
-    if (!rawSiteId && !siteName && !waterbody) return;
-
-    const siteId =
-      rawSiteId ||
-      `SITE-${Math.abs(
-        Math.round(downstreamLat * 1000000) * 31 +
-          Math.round(downstreamLong * 1000000),
-      )}`;
-
-    const existing = bySiteId.get(siteId);
-
-    if (existing) {
-      const existingSiteName = asString((existing as any).SiteName).trim();
-      const existingWaterbody = asString((existing as any).Waterbody).trim();
-      const existingCounty = asString((existing as any).County).trim();
-      const existingLocationDesc = asString(
-        (existing as any).LocDescription,
-      ).trim();
-
-      if (!existingSiteName && siteName) (existing as any).SiteName = siteName;
-      if (!existingWaterbody && waterbody)
-        (existing as any).Waterbody = waterbody;
-      if (!existingCounty && county) (existing as any).County = county;
-      if (!existingLocationDesc && locDescription)
-        (existing as any).LocDescription = locDescription;
-
-      return;
-    }
-
-    bySiteId.set(siteId, {
-      ...(row as LocationTable),
-      SiteID: siteId,
-      SiteName: siteName || siteId,
-      Waterbody: waterbody,
-      County: county,
-      State: state,
-      RiverBasin: riverBasin,
-      HUC7: huc7,
-      PhysiographicProvince: physiographicProvince,
-      RoadName: roadName,
-      RoadNumber: roadNumber,
-      LocDescription: locDescription,
-      LatitudeDD: downstreamLat,
-      LongitudeDD: downstreamLong,
-      DownstreamLat: downstreamLat,
-      DownstreamLong: downstreamLong,
-      UpstreamLat: getObjectNumber(row, upstreamLatKeys),
-      UpstreamLong: getObjectNumber(row, upstreamLongKeys),
-    } as LocationTable);
-  });
-
-  return [...bySiteId.values()].sort((a, b) =>
-    [
-      asString((a as any).Waterbody),
-      asString((a as any).SiteName),
-      asString((a as any).SiteID),
-    ]
-      .join(" ")
-      .localeCompare(
-        [
-          asString((b as any).Waterbody),
-          asString((b as any).SiteName),
-          asString((b as any).SiteID),
-        ].join(" "),
-      ),
-  );
-}
-
-
-
-function getObjectValue(obj: Record<string, unknown>, keys: string[]): unknown {
-  for (const key of keys) {
-    if (Object.prototype.hasOwnProperty.call(obj, key)) {
-      return obj[key];
-    }
-  }
-
-  const lowerKeyMap = new Map(
-    Object.keys(obj).map((key) => [key.toLowerCase(), key]),
-  );
-
-  for (const key of keys) {
-    const matchedKey = lowerKeyMap.get(key.toLowerCase());
-    if (matchedKey) {
-      return obj[matchedKey];
-    }
-  }
-
-  return undefined;
-}
-
-function getObjectString(obj: Record<string, unknown>, keys: string[]): string {
-  return asString(getObjectValue(obj, keys)).trim();
-}
-
-function getObjectNumber(obj: Record<string, unknown>, keys: string[]): number {
-  return asNumber(getObjectValue(obj, keys));
-}
-
-function cleanSites(data: LocationTable[]): SiteRecord[] {
-  return data
-    .map((rawSite) => {
-      const siteId = asString((rawSite as any).SiteID);
-      const siteName = asString((rawSite as any).SiteName);
-      const waterbody = asString((rawSite as any).Waterbody);
-      const county = asString((rawSite as any).County);
-      const lat = asNumber(
-        (rawSite as any).DownstreamLat ?? (rawSite as any).LatitudeDD,
-      );
-      const lng = asNumber(
-        (rawSite as any).DownstreamLong ?? (rawSite as any).LongitudeDD,
-      );
-
-      return {
-        SiteID: siteId,
-        SiteID_AccessDB: asString((rawSite as any).SiteID_AccessDB) || undefined,
-        SiteID_Previous: asString((rawSite as any).SiteID_Previous) || undefined,
-        SiteName: siteName,
-        Waterbody: waterbody,
-        County: county,
-        State: asString((rawSite as any).State),
-        RiverBasin: asString((rawSite as any).RiverBasin),
-        HUC7: asString((rawSite as any).HUC7),
-        PhysiographicProvince: asString(
-          (rawSite as any).PhysiographicProvince,
-        ),
-        RoadName: asString((rawSite as any).RoadName),
-        RoadNumber: asString((rawSite as any).RoadNumber),
-        LocDescription: asString((rawSite as any).LocDescription),
-        LatitudeDD: lat,
-        LongitudeDD: lng,
-        DownstreamLat: lat,
-        DownstreamLong: lng,
-        UpstreamLat: Number.isFinite(asNumber((rawSite as any).UpstreamLat))
-          ? asNumber((rawSite as any).UpstreamLat)
-          : null,
-        UpstreamLong: Number.isFinite(asNumber((rawSite as any).UpstreamLong))
-          ? asNumber((rawSite as any).UpstreamLong)
-          : null,
-        DraftSource: (rawSite as any).DraftSource,
-        PendingSourceFileId: (rawSite as any).PendingSourceFileId,
-        PendingSourceFileName: (rawSite as any).PendingSourceFileName,
-      } as SiteRecord;
-    })
-    .filter(
-      (site) =>
-        site.SiteID.trim() &&
-        site.SiteName.trim() &&
-        Number.isFinite(site.DownstreamLat) &&
-        Number.isFinite(site.DownstreamLong),
-    )
-    .filter(
-      (site) =>
-        site.DownstreamLat >= 36.4 &&
-        site.DownstreamLat <= 39.6 &&
-        site.DownstreamLong >= -83.8 &&
-        site.DownstreamLong <= -75.0,
-    );
-}
-
-
 function MapSizeInvalidator({
   basemap,
   siteCount,
@@ -695,6 +300,7 @@ function FlyToCurrentLocation({
 }
 
 function ExistingSiteStep({
+  uid,
   onBack,
   savedLocation = null,
   onLocationSaved,
@@ -748,81 +354,40 @@ function ExistingSiteStep({
     };
   }, []);
 
-  function loadCachedSiteIndex() {
-    const cached = loadCachedSitesData();
-
-    if (cached && cached.length > 0) {
-      const cleaned = cleanSites(cached);
-      setSites(cleaned);
-      setDataSource("cached");
-      setSiteStatusMessage(
-        `Loaded ${cleaned.length.toLocaleString()} cached NAIADD site(s)${
-          getCachedSitesTime() ? ` from ${getCachedSitesTime()}` : ""
-        }.`,
-      );
-      return;
-    }
-
-    setSites([]);
-    setDataSource("empty");
-    setSiteStatusMessage(
-      "No cached NAIADD snapshot site index is available yet. Use Refresh Sites once while online after syncing the NAIADD production snapshot.",
-    );
-  }
-
-  useEffect(() => {
-    loadCachedSiteIndex();
-    setLoading(false);
-  }, []);
-
-  async function refreshSiteCache() {
-    if (refreshingSites) return;
-
-    setRefreshingSites(true);
-    setSiteStatusMessage("Refreshing sites from the cached NAIADD production snapshot…");
-
+  const revision = useProductionRevision();
+  const requestId = useRef(0);
+  const manualRefresh = useRef(false);
+  async function loadSitesFromSources(refresh = false) {
+    const id = ++requestId.current;
+    if (refresh) {manualRefresh.current=true;setRefreshingSites(true);}
+    setSiteStatusMessage(refresh ? "Refreshing production, registered, draft and pending sites…" : "Loading NAIADD sites…");
     try {
-      const snapshotRows = await readSnapshotRows({
-        columns: [...SNAPSHOT_SITE_COLUMNS],
-      });
-
-      const snapshotSites = deriveSitesFromSnapshotRows(snapshotRows);
-
-      if (snapshotSites.length === 0) {
-        throw new Error(
-          "The cached NAIADD production snapshot did not contain usable site records. Sync the NAIADD production snapshot from the Home Dashboard first.",
-        );
-      }
-
-      const cleaned = cleanSites(
-        snapshotSites.map(
-          (site) =>
-            ({
-              ...site,
-              DraftSource: "snapshot",
-            }) as LocationTable,
-        ),
-      );
-
-      cacheSitesData(cleaned);
-      setSites(cleaned);
-      setDataSource("snapshot");
-      setSiteStatusMessage(
-        `Refreshed ${cleaned.length.toLocaleString()} unique sites from the cached NAIADD production snapshot.`,
-      );
+      const result = await getSiteIndex(uid,refresh);
+      if (id!==requestId.current) return;
+      setSites(result.sites as unknown as SiteRecord[]);
+      setDataSource(result.sites.length ? (result.cached ? "cached" : "snapshot") : "empty");
+      setSiteStatusMessage(`Published mapped sites: ${result.publishedCount.toLocaleString()} · Additional registered/draft/pending sites: ${Math.max(0,result.sites.length-result.publishedCount).toLocaleString()}.` +
+        (result.warnings.length ? " " + result.warnings.join(" ") : ""));
     } catch (error) {
-      console.warn("Unable to refresh existing site cache:", error);
-      setSiteStatusMessage(
-        error instanceof Error
-          ? error.message
-          : "Unable to refresh the site cache.",
-      );
-      loadCachedSiteIndex();
+      if(id===requestId.current) setSiteStatusMessage(error instanceof Error?error.message:"Unable to load sites.");
     } finally {
-      setRefreshingSites(false);
-      setLoading(false);
+      if(id===requestId.current){setLoading(false);setRefreshingSites(false);manualRefresh.current=false;}
     }
   }
+  function refreshSiteCache() { if(!manualRefresh.current) void loadSitesFromSources(true); }
+  useEffect(()=>{
+    if (!manualRefresh.current) void loadSitesFromSources();
+  },[uid,revision]);
+  useEffect(()=>{
+    const reload=()=>{if(!manualRefresh.current) void loadSitesFromSources();};
+    window.addEventListener(WORKFLOW_SESSION_EVENT,reload);
+    window.addEventListener(DELIVERY_CHANGED,reload);
+    return ()=>{
+      requestId.current++;
+      window.removeEventListener(WORKFLOW_SESSION_EVENT,reload);
+      window.removeEventListener(DELIVERY_CHANGED,reload);
+    };
+  },[uid]);
 
   useEffect(() => {
     if (
@@ -1154,7 +719,7 @@ function ExistingSiteStep({
               }`}
               onClick={() => selectSite(site)}
             >
-              <strong>{site.SiteName}</strong>
+              <strong>{site.SiteName}{site.DraftSource === "draft" ? " • Local draft" : site.DraftSource === "pending" ? " • Pending submission" : site.DraftSource === "registered" ? " • Registered site" : ""}</strong>
               <span>{site.Waterbody || "Unknown Waterbody"}</span>
               <small>
                 {site.SiteID}

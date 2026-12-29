@@ -1,28 +1,7 @@
 import {
-  collection,
-  doc,
-  getDoc,
-  getDocs,
-  orderBy,
-  query,
-} from "firebase/firestore";
-import { db } from "../firebase";
-import {
-  getPublishedDeltaIndex,
-  type PublishedDeltaIndex,
-  type PublishedDeltaMetadata,
-} from "./publishedDeltaService";
-import {
-  forceSyncSnapshot,
-  getCachedSnapshotMetadata,
-  readSnapshotCollectionRows,
-  readSnapshotRows,
-  syncSnapshotIfNeeded,
+  forceSyncSnapshot, getProductionRevision, readProductionDataset, readProductionCollection,
   type SnapshotSyncStatus,
 } from "./snapshotService";
-
-const PUBLISHED_DELTAS_COLLECTION = "publishedDeltas";
-const ROW_CHUNKS_COLLECTION = "rowChunks";
 
 export type CurrentDatasetRow = Record<string, unknown>;
 
@@ -65,25 +44,13 @@ export type RefreshCurrentDatasetResult = {
   dataset: CurrentDatasetResult;
 };
 
-type DeltaRowsCacheEntry = {
-  checksum: string;
-  rows: CurrentDatasetRow[];
-};
-
 type DatasetMemoryCache = {
   cacheKey: string;
   result: CurrentDatasetResult;
 };
 
-const deltaRowsCache = new Map<string, DeltaRowsCacheEntry>();
 let datasetMemoryCache: DatasetMemoryCache | null = null;
 let inFlightDatasetLoad: Promise<CurrentDatasetResult> | null = null;
-
-function asRecord(value: unknown): CurrentDatasetRow {
-  return value && typeof value === "object"
-    ? (value as CurrentDatasetRow)
-    : {};
-}
 
 function text(value: unknown): string {
   if (value === undefined || value === null) return "";
@@ -185,279 +152,31 @@ function latestDate(left: string, right: string): string {
   return rightTime > leftTime ? right : left;
 }
 
-function normalizedUniqueStrings(values: readonly string[]): string[] {
-  return [...new Set(values.map((value) => value.trim()).filter(Boolean))];
-}
-
-function buildDatasetCacheKey(
-  snapshotVersion: string,
-  index: PublishedDeltaIndex,
-): string {
-  const deltaSignature = index.activeDeltas
-    .map((entry) => `${entry.deltaId}:${entry.checksum}`)
-    .sort()
-    .join("|");
-
-  return [
-    snapshotVersion,
-    index.updatedAt,
-    ...normalizedUniqueStrings(index.activeDeltaIds).sort(),
-    deltaSignature,
-  ].join("::");
-}
-
-async function ensureSnapshotAvailable(
-  forceSnapshotRefresh = false,
-): Promise<SnapshotSyncStatus> {
-  const status = forceSnapshotRefresh
-    ? await forceSyncSnapshot()
-    : await syncSnapshotIfNeeded();
-
-  if (
-    status.state === "offline" &&
-    !getCachedSnapshotMetadata()
-  ) {
-    throw new Error(status.message);
-  }
-
-  return status;
-}
-
-async function readPublishedDeltaRows(
-  deltaId: string,
-  expectedChecksum = "",
-): Promise<CurrentDatasetRow[]> {
-  const cached = deltaRowsCache.get(deltaId);
-
-  if (
-    cached &&
-    (!expectedChecksum || cached.checksum === expectedChecksum)
-  ) {
-    return cached.rows;
-  }
-
-  const deltaReference = doc(
-    db,
-    PUBLISHED_DELTAS_COLLECTION,
-    deltaId,
-  );
-  const deltaSnapshot = await getDoc(deltaReference);
-
-  if (!deltaSnapshot.exists()) {
-    throw new Error(`Published delta ${deltaId} was not found.`);
-  }
-
-  const metadata = deltaSnapshot.data() as PublishedDeltaMetadata;
-
-  if (metadata.status !== "Published") {
-    throw new Error(
-      `Delta ${deltaId} has status ${metadata.status}, not Published.`,
-    );
-  }
-
-  if (
-    expectedChecksum &&
-    metadata.checksum &&
-    metadata.checksum !== expectedChecksum
-  ) {
-    throw new Error(
-      `Delta ${deltaId} checksum does not match the active delta index.`,
-    );
-  }
-
-  const chunksReference = collection(
-    deltaReference,
-    ROW_CHUNKS_COLLECTION,
-  );
-  const chunksSnapshot = await getDocs(
-    query(chunksReference, orderBy("chunkIndex", "asc")),
-  );
-
-  const rows: CurrentDatasetRow[] = [];
-
-  chunksSnapshot.docs.forEach((chunkDocument) => {
-    const chunk = asRecord(chunkDocument.data());
-    const chunkRows = Array.isArray(chunk.rows) ? chunk.rows : [];
-
-    chunkRows.forEach((row) => {
-      rows.push(asRecord(row));
-    });
-  });
-
-  if (
-    Number.isFinite(metadata.rowChunkCount) &&
-    metadata.rowChunkCount !== chunksSnapshot.size
-  ) {
-    throw new Error(
-      `Delta ${deltaId} expected ${metadata.rowChunkCount} row chunks but ${chunksSnapshot.size} were found.`,
-    );
-  }
-
-  if (
-    Number.isFinite(metadata.rowCount) &&
-    metadata.rowCount !== rows.length
-  ) {
-    throw new Error(
-      `Delta ${deltaId} expected ${metadata.rowCount} rows but ${rows.length} were loaded.`,
-    );
-  }
-
-  deltaRowsCache.set(deltaId, {
-    checksum: metadata.checksum || expectedChecksum,
-    rows,
-  });
-
-  return rows;
-}
-
-async function loadActiveDeltaRows(
-  index: PublishedDeltaIndex,
-): Promise<CurrentDatasetRow[]> {
-  const activeIds = normalizedUniqueStrings(index.activeDeltaIds);
-  const activeEntries = new Map(
-    index.activeDeltas.map((entry) => [entry.deltaId, entry]),
-  );
-
-  const activeIdSet = new Set(activeIds);
-
-  for (const cachedId of deltaRowsCache.keys()) {
-    if (!activeIdSet.has(cachedId)) {
-      deltaRowsCache.delete(cachedId);
-    }
-  }
-
-  const rowsByDelta = await Promise.all(
-    activeIds.map((deltaId) =>
-      readPublishedDeltaRows(
-        deltaId,
-        activeEntries.get(deltaId)?.checksum ?? "",
-      ),
-    ),
-  );
-
-  return rowsByDelta.flat();
-}
-
-async function buildCurrentDataset(
-  forceReload = false,
-): Promise<CurrentDatasetResult> {
-  await ensureSnapshotAvailable(false);
-
-  const snapshotMetadata = getCachedSnapshotMetadata();
-
-  if (!snapshotMetadata) {
-    throw new Error(
-      "The NAIADD snapshot was not available after synchronization.",
-    );
-  }
-
-  const deltaIndex = await getPublishedDeltaIndex();
-  const cacheKey = buildDatasetCacheKey(
-    snapshotMetadata.version,
-    deltaIndex,
-  );
-
-  if (
-    !forceReload &&
-    datasetMemoryCache?.cacheKey === cacheKey
-  ) {
-    return datasetMemoryCache.result;
-  }
-
-  const [snapshotRows, deltaRows] = await Promise.all([
-    readSnapshotRows(),
-    loadActiveDeltaRows(deltaIndex),
-  ]);
-
-  const result: CurrentDatasetResult = {
-    rows: [...snapshotRows, ...deltaRows],
-    source: {
-      snapshotVersion: snapshotMetadata.version,
-      snapshotRowCount: snapshotRows.length,
-      deltaIndexUpdatedAt: deltaIndex.updatedAt,
-      activeDeltaCount: normalizedUniqueStrings(
-        deltaIndex.activeDeltaIds,
-      ).length,
-      deltaRowCount: deltaRows.length,
-      totalRowCount: snapshotRows.length + deltaRows.length,
-      loadedAt: new Date().toISOString(),
-    },
-  };
-
-  datasetMemoryCache = {
-    cacheKey,
-    result,
-  };
-
+async function buildCurrentDataset(forceReload = false): Promise<CurrentDatasetResult> {
+  const cacheKey = getProductionRevision();
+  if (!forceReload && datasetMemoryCache?.cacheKey === cacheKey) return datasetMemoryCache.result;
+  const {rows,meta,overlay,baseRowCount,deltaRowCount}=await readProductionDataset();
+  const result: CurrentDatasetResult = {rows,source:{
+    snapshotVersion:meta.version,snapshotRowCount:baseRowCount,
+    deltaIndexUpdatedAt:overlay?.index.updatedAt ?? "",activeDeltaCount:overlay?.deltas.length ?? 0,
+    deltaRowCount,totalRowCount:rows.length,loadedAt:new Date().toISOString()
+  }};
+  if (cacheKey === getProductionRevision()) datasetMemoryCache = { cacheKey,result };
   return result;
 }
-
-/**
- * Loads the complete active NAIADD dataset:
- * historic snapshot rows followed by all rows from active published deltas.
- */
-export async function loadCurrentDataset(
-  forceReload = false,
-): Promise<CurrentDatasetResult> {
-  if (forceReload) {
-    clearCurrentDatasetMemoryCache();
-  }
-
-  if (inFlightDatasetLoad) {
-    return inFlightDatasetLoad;
-  }
-
-  inFlightDatasetLoad = buildCurrentDataset(forceReload);
-
-  try {
-    return await inFlightDatasetLoad;
-  } finally {
-    inFlightDatasetLoad = null;
-  }
+let inFlightRevision = "";
+export async function loadCurrentDataset(forceReload = false): Promise<CurrentDatasetResult> {
+  const revision = getProductionRevision();
+  if (!forceReload && inFlightDatasetLoad && inFlightRevision === revision) return inFlightDatasetLoad;
+  const task = buildCurrentDataset(forceReload);
+  inFlightRevision=revision; inFlightDatasetLoad=task;
+  try {return await task;} finally {if(inFlightDatasetLoad===task) inFlightDatasetLoad=null;}
 }
-
-/**
- * Loads a single collection without reading the entire historic snapshot.
- * Delta rows are filtered from the active published deltas.
- */
-export async function loadCollection(
-  collectionId: string,
-): Promise<CurrentCollectionResult> {
-  const normalizedCollectionId = collectionId.trim();
-
-  if (!normalizedCollectionId) {
-    throw new Error("CollectionID was empty.");
-  }
-
-  await ensureSnapshotAvailable(false);
-
-  let snapshotRows: CurrentDatasetRow[] = [];
-
-  try {
-    snapshotRows = await readSnapshotCollectionRows(
-      normalizedCollectionId,
-    );
-  } catch (error) {
-    const message =
-      error instanceof Error ? error.message : String(error);
-
-    if (!message.includes("was not found in the collection index")) {
-      throw error;
-    }
-  }
-
-  const deltaIndex = await getPublishedDeltaIndex();
-  const deltaRows = (await loadActiveDeltaRows(deltaIndex)).filter(
-    (row) => collectionIdFromRow(row) === normalizedCollectionId,
-  );
-
-  return {
-    collectionId: normalizedCollectionId,
-    rows: [...snapshotRows, ...deltaRows],
-    snapshotRowCount: snapshotRows.length,
-    deltaRowCount: deltaRows.length,
-    loadedAt: new Date().toISOString(),
-  };
+export async function loadCollection(collectionId: string): Promise<CurrentCollectionResult> {
+  const normalized = collectionId.trim();
+  if (!normalized) throw new Error("CollectionID was empty.");
+  const {rows,baseRowCount,deltaRowCount}=await readProductionCollection(normalized);
+  return {collectionId:normalized,rows,snapshotRowCount:baseRowCount,deltaRowCount,loadedAt:new Date().toISOString()};
 }
 
 /**
@@ -630,7 +349,7 @@ export async function searchSites(
  * caches, and rebuilds the current dataset from its authoritative sources.
  */
 export async function refreshCurrentDataset(): Promise<RefreshCurrentDatasetResult> {
-  const snapshot = await ensureSnapshotAvailable(true);
+  const snapshot = await forceSyncSnapshot();
 
   clearCurrentDatasetMemoryCache();
 
@@ -648,12 +367,11 @@ export async function refreshCurrentDataset(): Promise<RefreshCurrentDatasetResu
 export function clearCurrentDatasetMemoryCache(): void {
   datasetMemoryCache = null;
   inFlightDatasetLoad = null;
-  deltaRowsCache.clear();
 }
 
 /**
  * Returns the currently loaded result without triggering disk or network I/O.
  */
 export function getCurrentDatasetFromMemory(): CurrentDatasetResult | null {
-  return datasetMemoryCache?.result ?? null;
+  return datasetMemoryCache?.cacheKey === getProductionRevision() ? datasetMemoryCache.result : null;
 }

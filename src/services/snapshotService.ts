@@ -1,5 +1,7 @@
-import { doc, getDoc } from "firebase/firestore";
-import { db } from "../firebase";
+import { doc, getDocFromServer } from "firebase/firestore";
+import { auth, db } from "../firebase";
+import { boundedDatabaseRequest, fetchProductionOverlay } from "./publishedDatasetReader";
+import { activeRows, assertOverlay, collectionId, combineCollectionIndex, deltaSignature, projectRows, stableSerialize, validateCollectionIndex, type ProductionOverlay } from "./productionDataModel";
 
 const SNAPSHOT_DB_NAME = "naiadd_snapshot_cache_v1";
 const SNAPSHOT_DB_VERSION = 1;
@@ -7,12 +9,17 @@ const SNAPSHOT_STORE_NAME = "snapshotCache";
 
 const SNAPSHOT_RECORD_ID = "currentSnapshot";
 const COLLECTION_INDEX_RECORD_ID = "currentCollectionIndex";
+const OVERLAY_RECORD_ID = "currentProductionOverlay";
+export const PRODUCTION_DATA_EVENT = "naiadd:production-data-changed";
 const SNAPSHOT_META_KEY = "naiadd_snapshot_meta_v1";
 
 const OFFLINE_HELPER_BASE_URL = "http://127.0.0.1:43128";
 const OFFLINE_HELPER_SNAPSHOT_URL = `${OFFLINE_HELPER_BASE_URL}/snapshot`;
 const OFFLINE_HELPER_SNAPSHOT_META_URL = `${OFFLINE_HELPER_BASE_URL}/snapshot-meta`;
 const OFFLINE_HELPER_SNAPSHOT_INDEX_URL = `${OFFLINE_HELPER_BASE_URL}/snapshot-index`;
+const OFFLINE_HELPER_BUNDLE_URL = `${OFFLINE_HELPER_BASE_URL}/production-bundle`;
+const OFFLINE_HELPER_BUNDLE_META_URL = `${OFFLINE_HELPER_BASE_URL}/production-bundle-meta`;
+const OFFLINE_HELPER_BUNDLE_KEY_URL = `${OFFLINE_HELPER_BASE_URL}/production-bundle-key`;
 const OFFLINE_HELPER_SNAPSHOT_KEY_URL = `${OFFLINE_HELPER_BASE_URL}/snapshot-key`;
 
 export type SnapshotConfiguration = {
@@ -29,6 +36,11 @@ export type SnapshotMetadata = {
   sizeBytes: number;
   snapshotUrl: string;
   encrypted: true;
+  snapshotHmac?: string;
+  keyFingerprint?: string;
+  indexHmac?: string;
+  dataRevision?: string;
+  publishedCheckedAt?: string;
 };
 
 export type CachedSnapshot = {
@@ -65,6 +77,7 @@ export type SnapshotSyncStatus = {
   message: string;
   version?: string;
   sizeMB?: number;
+  helperSynced?: boolean;
 };
 
 type SnapshotCacheRecord = {
@@ -80,7 +93,33 @@ type CollectionIndexCacheRecord = {
   records: CollectionIndexRecord[];
 };
 
-type CacheRecord = SnapshotCacheRecord | CollectionIndexCacheRecord;
+type OverlayCacheRecord = { id: typeof OVERLAY_RECORD_ID; overlay: ProductionOverlay };
+type ProductionCache = { snapshot: SnapshotCacheRecord; index: CollectionIndexCacheRecord | null; overlay: ProductionOverlay | null };
+let cachedProduction: ProductionCache | null = null;
+let productionRead: Promise<ProductionCache | null> | null = null;
+let syncInFlight: Promise<SnapshotSyncStatus> | null = null;
+let syncIsForced=false;
+let restoreInFlight: Promise<boolean> | null = null;
+
+function publishMetadata(meta: SnapshotMetadata | null) {
+  try {
+    if (meta) localStorage.setItem(SNAPSHOT_META_KEY, JSON.stringify(meta));
+    else localStorage.removeItem(SNAPSHOT_META_KEY);
+  } catch { /* IndexedDB remains authoritative. */ }
+  window.dispatchEvent(new Event(PRODUCTION_DATA_EVENT));
+}
+export function productionRevisionFromMetadata(meta: SnapshotMetadata | null): string {
+  return meta ? JSON.stringify([meta.version,meta.snapshotHmac ?? meta.cachedAt,meta.dataRevision ?? "legacy"]) : "";
+}
+export function getProductionRevision(): string { return productionRevisionFromMetadata(getCachedSnapshotMetadata()); }
+if (typeof window !== "undefined") window.addEventListener("storage", event => {
+  if (event.key === SNAPSHOT_META_KEY) {
+    cachedProduction = null;
+    productionRead = null;
+    window.dispatchEvent(new Event(PRODUCTION_DATA_EVENT));
+  }
+});
+
 type DataRow = Record<string, unknown>;
 
 type EncryptedPayload = {
@@ -113,6 +152,7 @@ function openSnapshotDatabase(): Promise<IDBDatabase> {
     };
 
     request.onsuccess = () => resolve(request.result);
+    request.onblocked = () => reject(new Error("Close other NAIADD tabs to open the production database."));
     request.onerror = () => {
       reject(
         request.error ??
@@ -122,79 +162,71 @@ function openSnapshotDatabase(): Promise<IDBDatabase> {
   });
 }
 
-async function readCacheRecord<T extends CacheRecord>(
-  id: string,
-): Promise<T | null> {
+// Snapshot, matching row-offset index and published data commit together. A
+// failed request, validation, or quota error leaves the old transaction intact.
+async function commitProduction(value: ProductionCache): Promise<void> {
   const database = await openSnapshotDatabase();
-
-  return new Promise((resolve, reject) => {
-    const transaction = database.transaction(SNAPSHOT_STORE_NAME, "readonly");
-    const store = transaction.objectStore(SNAPSHOT_STORE_NAME);
-    const request = store.get(id);
-
-    request.onsuccess = () => {
-      resolve((request.result as T | undefined) ?? null);
-    };
-
-    request.onerror = () => {
-      reject(
-        request.error ??
-          new Error("Unable to read the local NAIADD snapshot cache."),
-      );
-    };
-
-    transaction.oncomplete = () => database.close();
-    transaction.onerror = () => database.close();
-    transaction.onabort = () => database.close();
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = database.transaction(SNAPSHOT_STORE_NAME, "readwrite");
+      const store = tx.objectStore(SNAPSHOT_STORE_NAME);
+      const previous = store.get(SNAPSHOT_RECORD_ID);
+      previous.onsuccess = () => {
+        const old = previous.result as SnapshotCacheRecord | undefined;
+        if (old?.meta.publishedCheckedAt && (!value.overlay ||
+            old.meta.publishedCheckedAt > value.overlay.checkedAt)) { tx.abort(); return; }
+        store.put(value.snapshot);
+        if (value.index) store.put(value.index); else store.delete(COLLECTION_INDEX_RECORD_ID);
+        if (value.overlay) store.put({ id: OVERLAY_RECORD_ID, overlay: value.overlay });
+        else store.delete(OVERLAY_RECORD_ID);
+      };
+      tx.oncomplete = () => resolve();
+      tx.onabort = tx.onerror = () => reject(tx.error ?? new Error("Production cache transaction failed."));
+    });
+  } finally { database.close(); }
+  cachedProduction = value;
+  publishMetadata(value.snapshot.meta);
 }
-
-async function writeCacheRecord(record: CacheRecord): Promise<void> {
-  const database = await openSnapshotDatabase();
-
-  return new Promise((resolve, reject) => {
-    const transaction = database.transaction(SNAPSHOT_STORE_NAME, "readwrite");
-    const store = transaction.objectStore(SNAPSHOT_STORE_NAME);
-    const request = store.put(record);
-
-    request.onsuccess = () => resolve();
-
-    request.onerror = () => {
-      reject(
-        request.error ??
-          new Error("Unable to write the local NAIADD snapshot cache."),
-      );
-    };
-
-    transaction.oncomplete = () => database.close();
-    transaction.onerror = () => database.close();
-    transaction.onabort = () => database.close();
-  });
+async function readProductionCache(): Promise<ProductionCache | null> {
+  if (cachedProduction) return cachedProduction;
+  if (productionRead) return productionRead;
+  const task = (async () => {
+    const database = await openSnapshotDatabase();
+    try {
+      return await new Promise<ProductionCache | null>((resolve,reject) => {
+        const tx = database.transaction(SNAPSHOT_STORE_NAME,"readonly");
+        const store = tx.objectStore(SNAPSHOT_STORE_NAME);
+        const snapshot = store.get(SNAPSHOT_RECORD_ID);
+        const index = store.get(COLLECTION_INDEX_RECORD_ID);
+        const overlay = store.get(OVERLAY_RECORD_ID);
+        tx.oncomplete = () => {
+          const base = snapshot.result as SnapshotCacheRecord | undefined;
+          if (!base?.blob || !base.meta?.version) { resolve(null); return; }
+          const idx = index.result as CollectionIndexCacheRecord | undefined;
+          const candidate = (overlay.result as OverlayCacheRecord | undefined)?.overlay;
+          let valid: ProductionOverlay | null = null;
+          if (candidate) try { assertOverlay(candidate,base.meta.version,base.meta.snapshotHmac ?? "",base.meta.indexHmac ?? ""); valid = candidate; }
+          catch (error) { console.warn("Published cache rejected:",error); }
+          const safeBase=valid?base:{...base,meta:{...base.meta,publishedCheckedAt:undefined,dataRevision:undefined}};
+          resolve({ snapshot: safeBase, index: idx?.version === base.meta.version ? idx : null, overlay: valid });
+        };
+        tx.onabort = tx.onerror = () => reject(tx.error ?? new Error("Production cache read failed."));
+      });
+    } finally { database.close(); }
+  })();
+  productionRead = task;
+  try {
+    const value = await task;
+    // Never let an older read overwrite a concurrent commit or invalidation.
+    if (productionRead === task && !cachedProduction) {
+      const previousMeta=getCachedSnapshotMetadata();
+      cachedProduction=value;
+      const meta=value?.snapshot.meta??null;
+      if(JSON.stringify(previousMeta)!==JSON.stringify(meta))publishMetadata(meta);
+    }
+    return cachedProduction ?? value;
+  } finally { if (productionRead === task) productionRead = null; }
 }
-
-async function deleteCacheRecord(id: string): Promise<void> {
-  const database = await openSnapshotDatabase();
-
-  return new Promise((resolve, reject) => {
-    const transaction = database.transaction(SNAPSHOT_STORE_NAME, "readwrite");
-    const store = transaction.objectStore(SNAPSHOT_STORE_NAME);
-    const request = store.delete(id);
-
-    request.onsuccess = () => resolve();
-
-    request.onerror = () => {
-      reject(
-        request.error ??
-          new Error("Unable to delete the local NAIADD snapshot cache."),
-      );
-    };
-
-    transaction.oncomplete = () => database.close();
-    transaction.onerror = () => database.close();
-    transaction.onabort = () => database.close();
-  });
-}
-
 function validateConfiguration(value: unknown): SnapshotConfiguration {
   if (!value || typeof value !== "object") {
     throw new Error("Snapshot configuration was empty.");
@@ -403,6 +435,7 @@ async function fetchEncryptedPayloadText(url: string): Promise<string> {
   const response = await fetch(url, {
     method: "GET",
     cache: "no-store",
+    signal: AbortSignal.timeout(120000),
   });
 
   if (!response.ok) {
@@ -419,194 +452,109 @@ async function fetchEncryptedPayload(url: string): Promise<EncryptedPayload> {
 }
 
 
-async function writeHelperJson(
-  url: string,
-  value: unknown,
-): Promise<boolean> {
-  try {
-    const response = await fetch(url, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(value),
-    });
-
-    return response.ok;
-  } catch {
-    return false;
-  }
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i=0;i<bytes.length;i+=16384) binary += String.fromCharCode(...bytes.subarray(i,i+16384));
+  return btoa(binary);
 }
-
-async function mirrorEncryptedSnapshotToHelper(
-  meta: SnapshotMetadata,
-  snapshotKey: string,
-  encryptedSnapshotText: string,
-): Promise<void> {
-  try {
-    await Promise.all([
-      fetch(OFFLINE_HELPER_SNAPSHOT_URL, {
-        method: "PUT",
-        headers: { "Content-Type": "application/octet-stream" },
-        body: new TextEncoder().encode(encryptedSnapshotText),
-      }),
-      writeHelperJson(OFFLINE_HELPER_SNAPSHOT_META_URL, meta),
-      writeHelperJson(OFFLINE_HELPER_SNAPSHOT_KEY_URL, {
-        snapshot_key: snapshotKey,
-      }),
-    ]);
-  } catch {
-    // Helper is optional on ordinary/mobile devices.
-  }
+async function encryptOverlay(value: ProductionOverlay, keyHex: string): Promise<string> {
+  const format = "NAIADD_AES_256_CBC_HMAC_SHA256_V1";
+  const keyBytes = hexToBytes(keyHex);
+  const aes = await crypto.subtle.importKey("raw", bytesToArrayBuffer(keyBytes.slice(0,32)), {name:"AES-CBC"}, false, ["encrypt"]);
+  const hmac = await crypto.subtle.importKey("raw", bytesToArrayBuffer(keyBytes.slice(32)), {name:"HMAC",hash:"SHA-256"}, false, ["sign"]);
+  const iv = crypto.getRandomValues(new Uint8Array(16));
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt({name:"AES-CBC",iv},aes,new TextEncoder().encode(JSON.stringify(value))));
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC",hmac,bytesToArrayBuffer(concatenateBytes([new TextEncoder().encode(format),iv,ciphertext]))));
+  return JSON.stringify({format,iv:bytesToBase64(iv),ciphertext:bytesToBase64(ciphertext),hmac:bytesToBase64(mac)});
 }
-
-async function mirrorEncryptedIndexToHelper(
-  encryptedIndexText: string,
-): Promise<void> {
-  try {
-    await fetch(OFFLINE_HELPER_SNAPSHOT_INDEX_URL, {
-      method: "PUT",
-      headers: { "Content-Type": "application/octet-stream" },
-      body: new TextEncoder().encode(encryptedIndexText),
-    });
-  } catch {
-    // Helper is optional on ordinary/mobile devices.
-  }
+async function helperGet(url: string, timeout = 4000): Promise<Response> {
+  return fetch(url,{cache:"no-store",signal:AbortSignal.timeout(timeout)});
 }
-
-export async function restoreSnapshotFromHelper(): Promise<boolean> {
+async function mirrorProduction(value: ProductionCache, key: string, encryptedSnapshot?: string, encryptedIndex?: string): Promise<{confirmed:boolean;legacyFilesSynced:boolean}> {
   try {
-    const [metaResponse, snapshotResponse, keyResponse] =
-      await Promise.all([
-        fetch(OFFLINE_HELPER_SNAPSHOT_META_URL, {
-          cache: "no-store",
-        }),
-        fetch(OFFLINE_HELPER_SNAPSHOT_URL, {
-          cache: "no-store",
-        }),
-        fetch(OFFLINE_HELPER_SNAPSHOT_KEY_URL, {
-          cache: "no-store",
-        }),
-      ]);
-
-    if (
-      !metaResponse.ok ||
-      !snapshotResponse.ok ||
-      !keyResponse.ok
-    ) {
-      return false;
-    }
-
-    const meta = (await metaResponse.json()) as SnapshotMetadata;
-    const keyPackage = (await keyResponse.json()) as {
-      snapshotKey?: unknown;
-    };
-    const snapshotKey =
-      typeof keyPackage.snapshotKey === "string"
-        ? keyPackage.snapshotKey.trim()
-        : "";
-
-    if (
-      !meta?.version ||
-      !/^[0-9a-fA-F]{128}$/.test(snapshotKey)
-    ) {
-      return false;
-    }
-
-    const encryptedSnapshotText = await snapshotResponse.text();
-    const decrypted = await decryptPayload(
-      parseEncryptedPayload(encryptedSnapshotText),
-      snapshotKey,
-    );
-
-    const blob = new Blob([decrypted], {
-      type: "application/octet-stream",
+    const status = await helperGet(OFFLINE_HELPER_BASE_URL + "/status");
+    if (!status.ok || (await status.json()).productionBundleVersion !== 1 || !value.overlay) return {confirmed:false,legacyFilesSynced:false};
+    // Never modify an older helper's snapshot files. The upgraded helper
+    // commits a single complete bundle, preserving the old one on failure.
+    const response=await fetch(OFFLINE_HELPER_BUNDLE_URL,{
+      method:"PUT",headers:{"Content-Type":"application/json"},signal:AbortSignal.timeout(120000),
+      body:JSON.stringify({format:"NAIADD_PRODUCTION_BUNDLE_V1",meta:value.snapshot.meta,
+        snapshot:encryptedSnapshot ? JSON.stringify(parseEncryptedPayload(encryptedSnapshot)) : undefined,index:encryptedIndex ? JSON.stringify(parseEncryptedPayload(encryptedIndex)) : undefined,overlay:await encryptOverlay(value.overlay,key),snapshotKey:key})
     });
-
-    const restoredMeta: SnapshotMetadata = {
-      ...meta,
-      sizeBytes: blob.size,
-      encrypted: true,
-    };
-
-    await writeCacheRecord({
-      id: SNAPSHOT_RECORD_ID,
-      meta: restoredMeta,
-      blob,
-    });
-
-    localStorage.setItem(
-      SNAPSHOT_META_KEY,
-      JSON.stringify(restoredMeta),
-    );
-
-    try {
-      const indexResponse = await fetch(
-        OFFLINE_HELPER_SNAPSHOT_INDEX_URL,
-        { cache: "no-store" },
-      );
-
-      if (indexResponse.ok) {
-        const encryptedIndexText = await indexResponse.text();
-        const indexPayload =
-          parseEncryptedPayload(encryptedIndexText);
-        const decryptedIndex = await decryptPayload(
-          indexPayload,
-          snapshotKey,
-        );
-        const records = normalizeIndexRecords(
-          JSON.parse(
-            new TextDecoder("utf-8").decode(decryptedIndex),
-          ),
-        );
-
-        await writeCacheRecord({
-          id: COLLECTION_INDEX_RECORD_ID,
-          version: restoredMeta.version,
-          cachedAt: new Date().toISOString(),
-          records,
-        });
-      }
-    } catch (error) {
-      console.warn(
-        "NAIADD snapshot restored, but the helper collection index could not be restored.",
-        error,
-      );
+    if (!response.ok) throw new Error(`Workspace production bundle write failed (${response.status}).`);
+    const ack=await response.json();
+    return {confirmed:ack.ok===true,legacyFilesSynced:ack.legacyFilesSynced===true};
+  } catch (error) { console.warn("Workspace production copy was not confirmed:",error); return {confirmed:false,legacyFilesSynced:false}; }
+}
+async function restoreHelper(): Promise<boolean> {
+  try {
+    const current = await readProductionCache();
+    const statusResponse=await helperGet(OFFLINE_HELPER_BASE_URL+"/status");
+    if (!statusResponse.ok) return false;
+    const newHelper=(await statusResponse.json()).productionBundleVersion===1;
+    let modern=false;
+    let metaResponse:Response;
+    if (newHelper) {
+      metaResponse=await helperGet(OFFLINE_HELPER_BUNDLE_META_URL,15000);
+      modern=metaResponse.ok;
+      // A corrupt modern bundle is not silently replaced with stale legacy data.
+      if (!modern && metaResponse.status!==404) return false;
     }
-
+    if (!modern) metaResponse=await helperGet(OFFLINE_HELPER_SNAPSHOT_META_URL);
+    if (!metaResponse!.ok) return false;
+    const meta=await metaResponse!.json() as SnapshotMetadata;
+    if (!meta?.version || !Number.isFinite(Date.parse(meta.cachedAt))) return false;
+    const localMeta=current?.snapshot.meta;
+    const incomingTime=Date.parse(meta.publishedCheckedAt ?? meta.cachedAt);
+    const localTime=Date.parse(localMeta?.publishedCheckedAt ?? localMeta?.cachedAt ?? "");
+    if(localMeta && (localTime>incomingTime || (localTime===incomingTime && current?.index && current.overlay))) return false;
+    if(current?.overlay && !modern) return false;
+    let encryptedBase:string,encryptedIndex:string,encryptedOverlay:string|undefined,key:string;
+    if (modern) {
+      const [bundleResponse,keyResponse]=await Promise.all([helperGet(OFFLINE_HELPER_BUNDLE_URL,120000),helperGet(OFFLINE_HELPER_BUNDLE_KEY_URL,15000)]);
+      if(!bundleResponse.ok||!keyResponse.ok)return false;
+      const bundle=await bundleResponse.json();
+      const keyPackage=await keyResponse.json();
+      if(bundle.format!=="NAIADD_PRODUCTION_BUNDLE_V1" || bundle.meta?.publishedCheckedAt!==meta.publishedCheckedAt ||
+          keyPackage.snapshotHmac!==meta.snapshotHmac) throw new Error("Workspace production bundle changed during restoration.");
+      encryptedBase=bundle.snapshot;encryptedIndex=bundle.index;encryptedOverlay=bundle.overlay;key=String(keyPackage.snapshotKey??"").trim();
+    } else {
+      const [base,index,keyResponse]=await Promise.all([helperGet(OFFLINE_HELPER_SNAPSHOT_URL,120000),helperGet(OFFLINE_HELPER_SNAPSHOT_INDEX_URL,120000),helperGet(OFFLINE_HELPER_SNAPSHOT_KEY_URL)]);
+      if(!base.ok||!index.ok||!keyResponse.ok)return false;
+      encryptedBase=await base.text();encryptedIndex=await index.text();key=String((await keyResponse.json()).snapshotKey??"").trim();
+    }
+    if(!/^[0-9a-fA-F]{128}$/.test(key))return false;
+    const basePayload=parseEncryptedPayload(encryptedBase);
+    const indexPayload=parseEncryptedPayload(encryptedIndex);
+    if ((meta.snapshotHmac && meta.snapshotHmac!==basePayload.hmac) || (meta.indexHmac && meta.indexHmac!==indexPayload.hmac))
+      throw new Error("Workspace snapshot and index fingerprints do not match.");
+    const [base,indexBytes]=await Promise.all([decryptPayload(basePayload,key),decryptPayload(indexPayload,key)]);
+    const records=normalizeIndexRecords(JSON.parse(new TextDecoder().decode(indexBytes)));
+    let overlay:ProductionOverlay|null=null;
+    if(modern){
+      if(!encryptedOverlay)throw new Error("Missing encrypted published-data overlay.");
+      const candidate:unknown=JSON.parse(new TextDecoder().decode(await decryptPayload(parseEncryptedPayload(encryptedOverlay),key)));
+      assertOverlay(candidate,meta.version,basePayload.hmac,indexPayload.hmac);
+      if(candidate.checkedAt!==meta.publishedCheckedAt)throw new Error("Workspace production manifest is incomplete.");
+      overlay=candidate;
+    }
+    const restoredMeta={...meta,sizeBytes:base.byteLength,encrypted:true as const,snapshotHmac:basePayload.hmac,indexHmac:indexPayload.hmac};
+    if(!modern){delete restoredMeta.publishedCheckedAt;delete restoredMeta.dataRevision;}
+    await commitProduction({snapshot:{id:SNAPSHOT_RECORD_ID,meta:restoredMeta,blob:new Blob([base])},
+      index:{id:COLLECTION_INDEX_RECORD_ID,version:meta.version,cachedAt:meta.cachedAt,records},overlay});
     return true;
-  } catch {
-    return false;
-  }
+  } catch(error){console.warn("Workspace production recovery skipped:",error);return false;}
 }
-
+export function restoreSnapshotFromHelper(): Promise<boolean> {
+  if (restoreInFlight) return restoreInFlight;
+  if (syncInFlight) return Promise.resolve(false);
+  const task = restoreHelper();
+  restoreInFlight = task;
+  void task.finally(() => { if (restoreInFlight === task) restoreInFlight = null; });
+  return task;
+}
 function normalizeIndexRecords(value: unknown): CollectionIndexRecord[] {
-  if (!Array.isArray(value)) {
-    throw new Error("Decrypted collection index was not an array.");
-  }
-
-  return value
-    .filter((item): item is Record<string, unknown> => {
-      if (!item || typeof item !== "object") {
-        return false;
-      }
-
-      return (
-        typeof item.CollectionID === "string" &&
-        Number.isFinite(Number(item.rowStart)) &&
-        Number.isFinite(Number(item.rowEnd))
-      );
-    })
-    .map((item) => {
-      const rowStart = Number(item.rowStart);
-      const rowEnd = Number(item.rowEnd);
-
-      return {
-        ...item,
-        CollectionID: String(item.CollectionID),
-        rowStart,
-        rowEnd,
-        rowCount: Number(item.rowCount ?? rowEnd - rowStart + 1),
-      } as CollectionIndexRecord;
-    });
+  return validateCollectionIndex(value);
 }
 
 function coerceParquetValue(value: unknown): unknown {
@@ -643,7 +591,8 @@ async function getAvailableParquetColumns(
 
 export async function fetchSnapshotConfiguration(): Promise<SnapshotConfiguration> {
   const reference = doc(db, "snapshotKeys", "current");
-  const snapshot = await getDoc(reference);
+  const snapshot = await boundedDatabaseRequest(getDocFromServer(reference), "Snapshot configuration");
+  if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) throw new Error("Snapshot configuration is not server confirmed.");
 
   if (!snapshot.exists()) {
     throw new Error("Firestore snapshotKeys/current was not found.");
@@ -680,7 +629,9 @@ export async function downloadCollectionIndex(
 }
 
 export function getCachedSnapshotMetadata(): SnapshotMetadata | null {
-  const stored = localStorage.getItem(SNAPSHOT_META_KEY);
+  if(cachedProduction) return cachedProduction.snapshot.meta;
+  let stored: string | null;
+  try { stored = localStorage.getItem(SNAPSHOT_META_KEY); } catch { return null; }
 
   if (!stored) {
     return null;
@@ -689,231 +640,117 @@ export function getCachedSnapshotMetadata(): SnapshotMetadata | null {
   try {
     return JSON.parse(stored) as SnapshotMetadata;
   } catch {
-    localStorage.removeItem(SNAPSHOT_META_KEY);
+    try { localStorage.removeItem(SNAPSHOT_META_KEY); } catch { /* unavailable */ }
     return null;
   }
 }
 
+async function getProductionCache(): Promise<ProductionCache | null> {
+  let value = await readProductionCache();
+  if (!value) {
+    if(syncInFlight) await syncInFlight.catch(()=>undefined);
+    else await restoreSnapshotFromHelper();
+    value=await readProductionCache();
+  }
+  return value;
+}
 export async function getCachedSnapshot(): Promise<CachedSnapshot | null> {
-  let record = await readCacheRecord<SnapshotCacheRecord>(
-    SNAPSHOT_RECORD_ID,
-  );
+  const value = await getProductionCache();
+  return value ? {meta:value.snapshot.meta,blob:value.snapshot.blob} : null;
+}
+export async function getCachedCollectionIndex(): Promise<CollectionIndexRecord[] | null> {
+  return (await getProductionCache())?.index?.records ?? null;
+}
+export async function ensureCollectionIndex(): Promise<CollectionIndexRecord[]> {
+  const index = await getCachedCollectionIndex();
+  if (!index) throw new Error("No matching local NAIADD collection index. Use Sync Database while signed in online.");
+  return index;
+}
+export async function getCachedProductionOverlay(): Promise<ProductionOverlay | null> {
+  return (await getProductionCache())?.overlay ?? null;
+}
 
-  if (!record?.blob || !record.meta) {
-    const restored = await restoreSnapshotFromHelper();
-
-    if (restored) {
-      record = await readCacheRecord<SnapshotCacheRecord>(
-        SNAPSHOT_RECORD_ID,
-      );
-    }
+async function performSync(force: boolean, supplied?: SnapshotConfiguration): Promise<SnapshotSyncStatus> {
+  // Await a restore already started by the login flow; do not race cache writes.
+  if (restoreInFlight) await restoreInFlight;
+  const old = await readProductionCache();
+  if (!navigator.onLine || !auth.currentUser) return {
+    state: old ? "cached" : "offline",
+    message: old ? "Offline or not signed in to Firebase. Using the last locally available database; no server sync was performed." : "Sign in online to download the NAIADD production database.",
+    version: old?.snapshot.meta.version,
+  };
+  const uid = auth.currentUser.uid;
+  const configuration = supplied ?? await fetchSnapshotConfiguration();
+  if (!configuration.snapshotIndexUrl) throw new Error("The production snapshot has no collection index URL. Previous cached data retained.");
+  const keyDigest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(configuration.snapshotKey));
+  const keyFingerprint=Array.from(new Uint8Array(keyDigest),b=>b.toString(16).padStart(2,"0")).join("");
+  let snapshot = old?.snapshot;
+  let index = old?.index;
+  let encryptedSnapshot: string | undefined;
+  let encryptedIndex: string | undefined;
+  if (force || !snapshot || !index || snapshot.meta.version !== configuration.version ||
+      !snapshot.meta.snapshotHmac || !snapshot.meta.indexHmac || snapshot.meta.snapshotUrl !== configuration.snapshotUrl || snapshot.meta.keyFingerprint !== keyFingerprint) {
+    [encryptedSnapshot,encryptedIndex] = await Promise.all([
+      fetchEncryptedPayloadText(configuration.snapshotUrl),
+      fetchEncryptedPayloadText(configuration.snapshotIndexUrl)
+    ]);
+    const basePayload = parseEncryptedPayload(encryptedSnapshot);
+    const indexPayload = parseEncryptedPayload(encryptedIndex);
+    const [bytes,indexBytes] = await Promise.all([decryptPayload(basePayload,configuration.snapshotKey),decryptPayload(indexPayload,configuration.snapshotKey)]);
+    const columns = await getAvailableParquetColumns(bytes);
+    if (!columns?.length) throw new Error("Downloaded production snapshot is not readable Parquet.");
+    const records = normalizeIndexRecords(JSON.parse(new TextDecoder().decode(indexBytes)));
+    const blob = new Blob([bytes]);
+    const cachedAt = new Date().toISOString();
+    snapshot = {id:SNAPSHOT_RECORD_ID,blob,meta:{version:configuration.version,cachedAt,sizeBytes:blob.size,snapshotUrl:configuration.snapshotUrl,encrypted:true,keyFingerprint,snapshotHmac:basePayload.hmac,indexHmac:indexPayload.hmac}};
+    index = {id:COLLECTION_INDEX_RECORD_ID,version:configuration.version,cachedAt,records};
   }
-
-  if (!record?.blob || !record.meta) {
-    return null;
-  }
-
+  if (!snapshot || !index || !snapshot.meta.snapshotHmac || !snapshot.meta.indexHmac) throw new Error("No complete downloaded snapshot.");
+  const overlay = await fetchProductionOverlay(configuration.version,snapshot.meta.snapshotHmac,snapshot.meta.indexHmac,old?.overlay ?? null);
+  assertOverlay(overlay,configuration.version,snapshot.meta.snapshotHmac,snapshot.meta.indexHmac);
+  const latest = await fetchSnapshotConfiguration();
+  if (latest.version !== configuration.version || latest.snapshotKey !== configuration.snapshotKey ||
+      latest.snapshotUrl !== configuration.snapshotUrl || latest.snapshotIndexUrl !== configuration.snapshotIndexUrl ||
+      auth.currentUser?.uid !== uid) throw new Error("Production configuration or account changed during sync. Retry Sync Database.");
+  const revisionBytes = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(stableSerialize([deltaSignature(overlay.index),overlay.registeredSites])));
+  const dataRevision = Array.from(new Uint8Array(revisionBytes),b => b.toString(16).padStart(2,"0")).join("");
+  const value: ProductionCache = {snapshot:{...snapshot,meta:{...snapshot.meta,dataRevision,publishedCheckedAt:overlay.checkedAt}},index,overlay};
+  await commitProduction(value);
+  const workspace = await mirrorProduction(value,configuration.snapshotKey,encryptedSnapshot,encryptedIndex);
+  const helperSynced=workspace.confirmed;
+  const rows = overlay.index.activeDeltas.reduce((sum,d)=>sum+d.rowCount,0);
   return {
-    meta: record.meta,
-    blob: record.blob,
+    state:"updated",version:configuration.version,sizeMB:formatMegabytes(snapshot.blob.size),helperSynced,
+    message:`Synchronized snapshot ${configuration.version} and ${rows.toLocaleString()} published delta rows. ${helperSynced ? (workspace.legacyFilesSynced ? "Workspace copy and compatibility files confirmed." : "Workspace bundle confirmed; legacy snapshot files need a refresh.") : "Browser copy confirmed; workspace copy not confirmed (helper may be unavailable or outdated)."}`
   };
 }
-
-export async function getCachedCollectionIndex(): Promise<
-  CollectionIndexRecord[] | null
-> {
-  const record = await readCacheRecord<CollectionIndexCacheRecord>(
-    COLLECTION_INDEX_RECORD_ID,
-  );
-
-  return record?.records ?? null;
+function runSync(force: boolean, configuration?: SnapshotConfiguration): Promise<SnapshotSyncStatus> {
+  if (syncInFlight) {
+    if(force && !syncIsForced) return syncInFlight.catch(()=>undefined).then(()=>runSync(true,configuration));
+    return syncInFlight;
+  }
+  const task = performSync(force, configuration);
+  syncInFlight = task; syncIsForced=force;
+  void task.then(() => { if (syncInFlight === task) syncInFlight = null; }, () => { if (syncInFlight === task) syncInFlight = null; });
+  return task;
+}
+export async function syncSnapshotIfNeeded(): Promise<SnapshotSyncStatus> { if (!getCachedSnapshotMetadata() && !syncInFlight) await restoreSnapshotFromHelper(); return runSync(false); }
+export async function forceSyncSnapshot(supplied?: SnapshotConfiguration): Promise<SnapshotSyncStatus> { if (!getCachedSnapshotMetadata() && !syncInFlight) await restoreSnapshotFromHelper(); return runSync(true,supplied); }
+// A publish can complete while another sync is already reading the old index.
+export async function refreshPublishedDataAfterPublication(): Promise<SnapshotSyncStatus> {
+  if(syncInFlight) await syncInFlight.catch(()=>undefined);
+  return runSync(false);
 }
 
-export async function cacheSnapshot(
-  configuration: SnapshotConfiguration,
-  blob: Blob,
-): Promise<SnapshotMetadata> {
-  const meta: SnapshotMetadata = {
-    version: configuration.version,
-    cachedAt: new Date().toISOString(),
-    sizeBytes: blob.size,
-    snapshotUrl: configuration.snapshotUrl,
-    encrypted: true,
-  };
-
-  await writeCacheRecord({
-    id: SNAPSHOT_RECORD_ID,
-    meta,
-    blob,
-  });
-
-  localStorage.setItem(SNAPSHOT_META_KEY, JSON.stringify(meta));
-
-  return meta;
-}
-
-async function cacheCollectionIndex(
-  version: string,
-  records: CollectionIndexRecord[],
-): Promise<void> {
-  await writeCacheRecord({
-    id: COLLECTION_INDEX_RECORD_ID,
-    version,
-    cachedAt: new Date().toISOString(),
-    records,
-  });
-}
-
-export async function ensureCollectionIndex(): Promise<
-  CollectionIndexRecord[]
-> {
-  const configuration = await fetchSnapshotConfiguration();
-  const cached =
-    await readCacheRecord<CollectionIndexCacheRecord>(
-      COLLECTION_INDEX_RECORD_ID,
-    );
-
-  if (
-    cached?.version === configuration.version &&
-    Array.isArray(cached.records)
-  ) {
-    return cached.records;
-  }
-
-  if (!configuration.snapshotIndexUrl) {
-    throw new Error(
-      "snapshotIndexUrl is missing from Firestore snapshotKeys/current.",
-    );
-  }
-
-  const encryptedIndexText = await fetchEncryptedPayloadText(
-    configuration.snapshotIndexUrl,
-  );
-  const decryptedIndex = await decryptPayload(
-    parseEncryptedPayload(encryptedIndexText),
-    configuration.snapshotKey,
-  );
-  const records = normalizeIndexRecords(
-    JSON.parse(new TextDecoder("utf-8").decode(decryptedIndex)),
-  );
-
-  await cacheCollectionIndex(configuration.version, records);
-  void mirrorEncryptedIndexToHelper(encryptedIndexText);
-  void writeHelperJson(OFFLINE_HELPER_SNAPSHOT_KEY_URL, {
-    snapshot_key: configuration.snapshotKey,
-  });
-
-  return records;
-}
-
-export async function syncSnapshotIfNeeded(): Promise<SnapshotSyncStatus> {
-  let cachedMeta = getCachedSnapshotMetadata();
-
-  if (!cachedMeta) {
-    const restored = await restoreSnapshotFromHelper();
-
-    if (restored) {
-      cachedMeta = getCachedSnapshotMetadata();
-    }
-  }
-
-  if (!navigator.onLine) {
-    return cachedMeta
-      ? {
-          state: "cached",
-          message: `Cached snapshot ${cachedMeta.version} is available offline.`,
-          version: cachedMeta.version,
-          sizeMB: formatMegabytes(cachedMeta.sizeBytes),
-        }
-      : {
-          state: "offline",
-          message:
-            "No production snapshot is cached. Connect once to download it.",
-        };
-  }
-
-  const configuration = await fetchSnapshotConfiguration();
-
-  if (
-    cachedMeta?.version === configuration.version &&
-    cachedMeta.sizeBytes > 0
-  ) {
-    return {
-      state: "cached",
-      message: `Snapshot ${cachedMeta.version} is already cached.`,
-      version: cachedMeta.version,
-      sizeMB: formatMegabytes(cachedMeta.sizeBytes),
-    };
-  }
-
-  return forceSyncSnapshot(configuration);
-}
-
-export async function forceSyncSnapshot(
-  suppliedConfiguration?: SnapshotConfiguration,
-): Promise<SnapshotSyncStatus> {
-  if (!navigator.onLine) {
-    return {
-      state: "offline",
-      message: "Network unavailable. Connect to download the snapshot.",
-    };
-  }
-
-  const configuration =
-    suppliedConfiguration ?? (await fetchSnapshotConfiguration());
-
-  const encryptedSnapshotText = await fetchEncryptedPayloadText(
-    configuration.snapshotUrl,
-  );
-  const decryptedSnapshot = await decryptPayload(
-    parseEncryptedPayload(encryptedSnapshotText),
-    configuration.snapshotKey,
-  );
-  const blob = new Blob([decryptedSnapshot], {
-    type: "application/octet-stream",
-  });
-
-  const meta = await cacheSnapshot(configuration, blob);
-
-  void mirrorEncryptedSnapshotToHelper(
-    meta,
-    configuration.snapshotKey,
-    encryptedSnapshotText,
-  );
-
-  if (configuration.snapshotIndexUrl) {
-    const encryptedIndexText = await fetchEncryptedPayloadText(
-      configuration.snapshotIndexUrl,
-    );
-    const decryptedIndex = await decryptPayload(
-      parseEncryptedPayload(encryptedIndexText),
-      configuration.snapshotKey,
-    );
-    const records = normalizeIndexRecords(
-      JSON.parse(
-        new TextDecoder("utf-8").decode(decryptedIndex),
-      ),
-    );
-
-    await cacheCollectionIndex(configuration.version, records);
-    void mirrorEncryptedIndexToHelper(encryptedIndexText);
-  }
-
-  return {
-    state: "updated",
-    message: `Downloaded and decrypted snapshot ${meta.version} (${formatMegabytes(
-      meta.sizeBytes,
-    )} MB).`,
-    version: meta.version,
-    sizeMB: formatMegabytes(meta.sizeBytes),
-  };
-}
 
 export async function readSnapshotRows(
   options: SnapshotReadOptions = {},
 ): Promise<DataRow[]> {
   const cached = await getCachedSnapshot();
+  return readBaseRows(cached, options);
+}
 
+async function readBaseRows(cached: CachedSnapshot | null, options: SnapshotReadOptions = {}): Promise<DataRow[]> {
   if (!cached?.blob) {
     throw new Error("No cached NAIADD snapshot is available.");
   }
@@ -948,34 +785,60 @@ export async function readSnapshotRows(
   return rows.map(coerceParquetRow);
 }
 
-export async function readSnapshotCollectionRows(
-  collectionID: string,
-): Promise<DataRow[]> {
-  const normalizedCollectionID = collectionID.trim();
-
-  if (!normalizedCollectionID) {
-    throw new Error("CollectionID was empty.");
+async function readBaseCollection(value: ProductionCache, id: string): Promise<DataRow[]> {
+  if (!value.index) throw new Error("The matching cached collection index is missing. Sync Database.");
+  const matches=value.index.records.filter(r=>r.CollectionID===id);
+  const rows:DataRow[]=[];
+  for(const match of matches) {
+    const part=await readBaseRows(value.snapshot,{rowStart:Math.max(0,match.rowStart-1),rowEnd:match.rowEnd});
+    if(part.length!==match.rowCount || part.some(row=>collectionId(row)!==id))
+      throw new Error(`Cached collection index does not match ${id}. Use Sync Database; no mismatched rows were returned.`);
+    for(const row of part)rows.push(row);
   }
-
-  const index = await ensureCollectionIndex();
-  const match = index.find(
-    (record) => record.CollectionID === normalizedCollectionID,
-  );
-
-  if (!match) {
-    throw new Error(
-      `CollectionID ${normalizedCollectionID} was not found in the collection index.`,
-    );
-  }
-
-  /*
-    The R-generated index uses 1-based inclusive row numbers.
-    hyparquet expects a zero-based rowStart and exclusive rowEnd.
-  */
-  return readSnapshotRows({
-    rowStart: Math.max(0, match.rowStart - 1),
-    rowEnd: match.rowEnd,
-  });
+  return rows;
+}
+export async function readSnapshotCollectionRows(collectionID: string): Promise<DataRow[]> {
+  const value = await getProductionCache();
+  if (!value) throw new Error("No cached NAIADD snapshot.");
+  const rows = await readBaseCollection(value, collectionID.trim());
+  if (!rows.length) throw new Error(`CollectionID ${collectionID} was not found in the collection index.`);
+  return rows;
+}
+// All production readers use the same atomic base + published overlay. Never
+// include drafts, pending submissions, or registered-site-only rows in statistics.
+export async function readProductionDataset(options: Pick<SnapshotReadOptions,"columns"> = {}) {
+  const value=await getProductionCache();
+  if(!value)throw new Error("No cached NAIADD production database. Sync Database while online.");
+  const base=await readBaseRows(value.snapshot,options);
+  const delta=projectRows(activeRows(value.overlay),options.columns);
+  return {rows:base.concat(delta),meta:value.snapshot.meta,overlay:value.overlay,baseRowCount:base.length,deltaRowCount:delta.length};
+}
+export async function readProductionRows(options: Pick<SnapshotReadOptions,"columns"> = {}): Promise<DataRow[]> {
+  return (await readProductionDataset(options)).rows;
+}
+export async function readProductionCollection(id:string) {
+  const value=await getProductionCache();
+  if(!value)throw new Error("No cached NAIADD production database.");
+  const base=await readBaseCollection(value,id.trim());
+  const delta=activeRows(value.overlay).filter(row=>collectionId(row)===id.trim());
+  return {rows:base.concat(delta),baseRowCount:base.length,deltaRowCount:delta.length};
+}
+export async function readProductionCollectionRows(id: string): Promise<DataRow[]> {
+  return (await readProductionCollection(id)).rows;
+}
+export async function getProductionCatalog() {
+  const value=await getProductionCache();
+  return value?.index?{collectionIndex:combineCollectionIndex(value.index.records,activeRows(value.overlay)),overlay:value.overlay,meta:value.snapshot.meta}:null;
+}
+export async function getProductionCollectionIndex(): Promise<CollectionIndexRecord[] | null> {
+  return (await getProductionCatalog())?.collectionIndex??null;
+}
+export async function readProductionColumnNames(): Promise<string[]> {
+  const value = await getProductionCache();
+  if (!value) throw new Error("No cached NAIADD production database.");
+  const columns = new Set(await getAvailableParquetColumns(await value.snapshot.blob.arrayBuffer()) ?? []);
+  for (const row of activeRows(value.overlay)) for (const name of Object.keys(row)) columns.add(name);
+  return [...columns];
 }
 
 export async function readSnapshotColumnNames(): Promise<string[]> {
@@ -993,14 +856,19 @@ export async function readSnapshotColumnNames(): Promise<string[]> {
 }
 
 export async function clearSnapshotCache(): Promise<void> {
-  await Promise.all([
-    deleteCacheRecord(SNAPSHOT_RECORD_ID),
-    deleteCacheRecord(COLLECTION_INDEX_RECORD_ID),
-  ]);
-
-  localStorage.removeItem(SNAPSHOT_META_KEY);
+  if (syncInFlight) throw new Error("Wait for the active database synchronization.");
+  const database = await openSnapshotDatabase();
+  try {
+    await new Promise<void>((resolve,reject)=>{
+      const tx=database.transaction(SNAPSHOT_STORE_NAME,"readwrite");
+      tx.objectStore(SNAPSHOT_STORE_NAME).clear();
+      tx.oncomplete=()=>resolve();
+      tx.onabort=tx.onerror=()=>reject(tx.error);
+    });
+  } finally {database.close();}
+  cachedProduction=null; productionRead=null;
+  publishMetadata(null);
 }
-
 
 // ---------------------------------------------------------------------
 // Backwards compatibility aliases (temporary)
@@ -1013,22 +881,22 @@ export function getCachedVadmaSnapshotMeta() {
 export async function readCachedVadmaSnapshotRows(
   options?: SnapshotReadOptions,
 ) {
-  return readSnapshotRows(options);
+  return readProductionRows(options);
 }
 
 
 export async function getCachedVadmaCollectionIndex() {
-  return getCachedCollectionIndex();
+  return getProductionCollectionIndex();
 }
 
 
 export async function readCachedVadmaSnapshotCollectionRows(
   collectionID: string,
 ) {
-  return readSnapshotCollectionRows(collectionID);
+  return readProductionCollectionRows(collectionID);
 }
 
 
 export async function readCachedVadmaSnapshotColumnNames() {
-  return readSnapshotColumnNames();
+  return readProductionColumnNames();
 }

@@ -1,3 +1,4 @@
+import { useProductionRevision } from "../hooks/useProductionRevision";
 import {
   useEffect,
   useMemo,
@@ -574,6 +575,7 @@ function distributionPointIcon(record: DistributionRecord, pointSize: number) {
 }
 
 export default function DistributionsPage() {
+  const databaseRevision=useProductionRevision();
   const [records, setRecords] = useState<DistributionRecord[]>([]);
   const [species, setSpecies] = useState<DistributionSpecies[]>([]);
   const [selectedBova, setSelectedBova] = useState("");
@@ -641,7 +643,7 @@ export default function DistributionsPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [databaseRevision]);
 
   useEffect(() => {
     let cancelled = false;

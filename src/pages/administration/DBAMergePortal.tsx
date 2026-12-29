@@ -1,3 +1,4 @@
+import { refreshPublishedDataAfterPublication } from "../../services/snapshotService";
 import {
   useEffect,
   useMemo,
@@ -744,8 +745,14 @@ export default function DBAMergePortal({
         `Delta ${result.deltaId} was published successfully with ${result.submissionCount} submission${result.submissionCount === 1 ? "" : "s"}, ${result.rowCount} flattened row${result.rowCount === 1 ? "" : "s"}, ${result.collectionCount} collection${result.collectionCount === 1 ? "" : "s"}, and ${result.siteCount} site${result.siteCount === 1 ? "" : "s"}.`,
       );
 
-      const loaded = await listSubmissionQueue();
-      setRecords(loaded);
+      try {
+        const sync = await refreshPublishedDataAfterPublication();
+        if (sync.state !== "updated") setMessage("Publication succeeded. Local database refresh is pending; use Sync Database.");
+      } catch (error) {
+        setMessage(`Publication succeeded, but local database refresh failed: ${error instanceof Error ? error.message : String(error)}. Do not publish again; use Sync Database.`);
+      }
+      try { setRecords(await listSubmissionQueue()); }
+      catch { setMessage(current=>current || "Publication succeeded. Queue refresh is pending."); }
     } catch (error) {
       setMessage(
         error instanceof Error

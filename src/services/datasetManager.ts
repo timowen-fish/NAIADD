@@ -1,12 +1,12 @@
 import {
-  ensureCollectionIndex,
+  getProductionCatalog,
+  getProductionRevision,
+  PRODUCTION_DATA_EVENT,
   forceSyncSnapshot,
   getCachedSnapshotMetadata,
-  syncSnapshotIfNeeded,
   type CollectionIndexRecord,
 } from "./snapshotService";
 import {
-  getPublishedDeltaIndex,
   type PublishedDeltaIndex,
 } from "./publishedDeltaService";
 import {
@@ -67,6 +67,7 @@ const listeners = new Set<DatasetManagerListener>();
 
 let status: DatasetManagerStatus = "idle";
 let catalog: DatasetCatalog | null = null;
+let catalogRevision = "";
 let inFlightLoad: Promise<void> | null = null;
 let lastError = "";
 let loadedAt = "";
@@ -116,7 +117,7 @@ function getDiagnostics(): DatasetManagerDiagnostics {
   const snapshotMeta = getCachedSnapshotMetadata();
   const collectionIndex = catalog?.collectionIndex ?? [];
   const deltaIndex = catalog?.deltaIndex;
-  const historicRows = snapshotRowCount(collectionIndex);
+  const historicRows = Math.max(0, snapshotRowCount(collectionIndex) - (deltaIndex ? deltaRowCount(deltaIndex) : 0));
   const publishedRows = deltaIndex
     ? deltaRowCount(deltaIndex)
     : 0;
@@ -173,7 +174,7 @@ function emit(
 async function loadCatalog(
   forceRefresh: boolean,
 ): Promise<void> {
-  if (!forceRefresh && catalog) {
+  if (!forceRefresh && catalog && catalogRevision === getProductionRevision()) {
     return;
   }
 
@@ -187,22 +188,12 @@ async function loadCatalog(
 
   inFlightLoad = (async () => {
     try {
-      if (forceRefresh) {
-        await forceSyncSnapshot();
-      } else {
-        await syncSnapshotIfNeeded();
-      }
-
-      const [collectionIndex, deltaIndex] =
-        await Promise.all([
-          ensureCollectionIndex(),
-          getPublishedDeltaIndex(),
-        ]);
-
-      catalog = {
-        collectionIndex,
-        deltaIndex,
-      };
+      if (forceRefresh) await forceSyncSnapshot();
+      const production = await getProductionCatalog();
+      if (!production) throw new Error("No matching cached collection index. Use Sync Database.");
+      const {collectionIndex,overlay}=production;
+      catalog = {collectionIndex,deltaIndex:overlay?.index ?? {schemaVersion:1,updatedAt:"",activeDeltaIds:[],activeDeltas:[]}};
+      catalogRevision = getProductionRevision();
 
       loadedAt = new Date().toISOString();
       indexBuiltAt = loadedAt;
@@ -233,13 +224,12 @@ function initialize(): Promise<void> {
 }
 
 function refresh(): Promise<void> {
-  catalog = null;
   return loadCatalog(true);
 }
 
 function clear(): void {
   catalog = null;
-  inFlightLoad = null;
+  catalogRevision = "";
   lastError = "";
   loadedAt = "";
   indexBuiltAt = "";
@@ -294,8 +284,11 @@ export const DatasetManager = {
   getDeltaIndex,
   getCollection,
   subscribe,
-  isReady: () => catalog !== null && status === "ready",
+  isReady: () => catalog !== null && status === "ready" && catalogRevision === getProductionRevision(),
   getStatus: () => status,
 };
 
+if (typeof window !== "undefined") window.addEventListener(PRODUCTION_DATA_EVENT, () => {
+  if (!inFlightLoad && catalog && catalogRevision !== getProductionRevision()) void initialize().catch(()=> undefined);
+});
 export default DatasetManager;

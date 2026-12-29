@@ -774,3 +774,33 @@
   color: #fff3df;
   font-weight: 950;
 }
+
+/* Spreadsheet import and saved-draft status, shared by all mussel forms. */
+.musselBulkImport, .musselDraftStatus {
+  color: var(--vadma-text, #f8fafc); background: var(--vadma-card-bg, #1f232a);
+  border: 1px solid var(--vadma-border, #64748b); border-radius: 14px; padding: 14px;
+}
+.musselBulkHeading, .musselDraftStatus, .musselImportControls, .musselPreviewPager {
+  display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap;
+}
+.musselBulkHeading h2 { margin: 0 0 4px; font-size: 1.12rem; }
+.musselBulkHeading p, .musselBulkBody p { margin: 4px 0 10px; color: var(--vadma-text-muted, #bbc5d1); }
+.musselBulkBody { margin-top: 10px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+.musselImportControls { justify-content: flex-start; }
+.musselImportButton {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 9px 12px; border: 1px solid var(--vadma-border, #64748b); border-radius: 8px;
+  background: var(--vadma-card-bg, #1f232a); color: var(--vadma-text, #f8fafc);
+  cursor: pointer; font-weight: 700;
+}
+.musselImportButton:disabled { opacity: .45; cursor: not-allowed; }
+.musselImportButton input[type="file"] { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.musselImportButton:focus-within { outline: 2px solid var(--vadma-accent, #ff9f43); }
+.musselPasteLabel { display: grid; width: 100%; gap: 5px; }
+.musselPasteLabel textarea { width: 100%; max-height: 140px; box-sizing: border-box; padding: 8px; border-radius: 8px; color: var(--vadma-text, #f8fafc); background: var(--vadma-card-bg, #1f232a); border: 1px solid var(--vadma-border, #64748b); }
+.musselImportPreview { width: 100%; display: grid; gap: 8px; }
+.musselImportPreview .finalTableWrap { max-width: 100%; }
+.musselImportTable { width: 100%; border-collapse: collapse; white-space: nowrap; }
+.musselImportTable th, .musselImportTable td { padding: 6px; text-align: left; border-bottom: 1px solid var(--vadma-border, #64748b); }
+.musselPreviewPager { justify-content: flex-end; margin: 8px 0; }
+.musselPreviewPager span { margin-right: auto; }

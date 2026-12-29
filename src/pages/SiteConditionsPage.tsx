@@ -1,3 +1,4 @@
+import { useProductionRevision } from "../hooks/useProductionRevision";
 import { useEffect, useMemo, useState } from "react";
 import CurrentConditions, {
   type DashboardSite,
@@ -46,6 +47,7 @@ function toDashboardSite(site: LocationRecord): DashboardSite | null {
 }
 
 export default function SiteConditionsPage() {
+  const revision=useProductionRevision();
   const [sites, setSites] = useState<LocationRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -82,7 +84,7 @@ export default function SiteConditionsPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [revision]);
 
   const dashboardSites = useMemo(
     () =>

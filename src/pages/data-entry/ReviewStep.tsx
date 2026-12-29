@@ -101,7 +101,7 @@ export default function ReviewStep({
 
         return (
           name !== "" &&
-          name !== "No Specimen"
+          !["no specimen", "nofish"].includes(name.toLowerCase())
         );
       }),
     [rows],
@@ -186,6 +186,7 @@ export default function ReviewStep({
     [realRows],
   );
 
+  const missingNames = useMemo(() => rows.filter(row => !display(firstValue(row, ["ScientificName", "scientificName"]), "")).length, [rows]);
   const missingCondition = realRows.filter(
     (row) =>
       display(
@@ -247,6 +248,12 @@ export default function ReviewStep({
       ? { level: "complete", text: "Specimen data entered", action: onEditSpecimens }
       : { level: "error", text: "Specimen data is required", action: onEditSpecimens },
   ];
+
+  if (missingNames > 0) validationItems.push({
+    level: "error",
+    text: `${missingNames} specimen row(s) missing Scientific Name. Partial rows were retained in the draft.`,
+    action: onEditSpecimens,
+  });
 
   if (missingCondition > 0) {
     validationItems.push({

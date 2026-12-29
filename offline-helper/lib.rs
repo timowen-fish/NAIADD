@@ -32,6 +32,12 @@ const SESSION_CHOOSER_URL: &str = "http://127.0.0.1:43128/session";
 const SNAPSHOT_FILENAME: &str = "NAIADD_Offline_Snapshot.naiadd";
 const SNAPSHOT_META_FILENAME: &str = "NAIADD_Offline_SnapshotMeta.json";
 const SNAPSHOT_INDEX_FILENAME: &str = "NAIADD_Offline_SnapshotIndex.naiadd";
+// A single encrypted-component bundle is the authoritative cross-origin copy.
+// Legacy snapshot files remain available for external tools.
+const PRODUCTION_BUNDLE_FILENAME: &str = "NAIADD_Offline_Production.naiadd";
+const PRODUCTION_BUNDLE_PATH: &str = "/production-bundle";
+const PRODUCTION_META_PATH: &str = "/production-bundle-meta";
+const PRODUCTION_KEY_PATH: &str = "/production-bundle-key";
 const SNAPSHOT_KEY_PATH: &str = "/snapshot-key";
 const WINDOWS_SNAPSHOT_KEY_SERVICE: &str = "NAIADD Offline Snapshot";
 const WINDOWS_SNAPSHOT_KEY_ACCOUNT: &str = "production-snapshot";
@@ -64,6 +70,7 @@ struct HelperStatus {
     workspace_exists: bool,
     workspace_writable: bool,
     snapshot_exists: bool,
+    production_bundle_version: u8,
     offline_app_exists: bool,
     offline_app_url: String,
     offline_app_version: Option<String>,
@@ -947,7 +954,8 @@ fn status() -> HelperStatus {
         workspace_path: WORKSPACE_PATH.to_string(),
         workspace_exists,
         workspace_writable,
-        snapshot_exists: snapshot_path().is_file(),
+        snapshot_exists: snapshot_path().is_file() || production_bundle_path().is_file(),
+        production_bundle_version: 1,
         offline_app_exists: app_path().join("index.html").is_file(),
         offline_app_url: format!("http://{API_ADDRESS}/"),
         offline_app_version: read_local_app_manifest()
@@ -1621,6 +1629,158 @@ fn atomic_json_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::rename(&temp, path)
 }
 
+fn production_bundle_path() -> PathBuf {
+    workspace_path().join(PRODUCTION_BUNDLE_FILENAME)
+}
+
+// The snapshot key is never written to the bundle or metadata. Keeping a key
+// entry per authenticated ciphertext fingerprint preserves the previous bundle
+// even if publication rotates the snapshot key and a new commit fails.
+fn production_key_entry(fingerprint: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(WINDOWS_SNAPSHOT_KEY_SERVICE, &format!("production-{}", sha256_hex(fingerprint.as_bytes())))
+        .map_err(|error| error.to_string())
+}
+
+fn read_production_bundle() -> Result<Value, String> {
+    let bytes = fs::read(production_bundle_path()).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+fn encrypted_envelope_matches(text: &str, expected_hmac: Option<&str>) -> bool {
+    let value: Value = match serde_json::from_str(text) { Ok(v) => v, Err(_) => return false };
+    let format = value["format"].as_str().unwrap_or("");
+    let valid = ["NAIADD_AES_256_CBC_HMAC_SHA256_V1","naiadd_AES_256_CBC_HMAC_SHA256_V1","VADMA_AES_256_CBC_HMAC_SHA256_V1"].contains(&format)
+        && ["iv","ciphertext","hmac"].iter().all(|key| value[*key].as_str().map(|s| !s.is_empty()).unwrap_or(false));
+    valid && expected_hmac.map(|h| value["hmac"].as_str()==Some(h)).unwrap_or(true)
+}
+fn merge_production_bundle(incoming: &Value, previous: Option<&Value>) -> Result<Value, String> {
+    let meta = &incoming["meta"];
+    let required = ["version", "snapshotHmac", "indexHmac", "publishedCheckedAt", "dataRevision"];
+    if incoming["format"] != "NAIADD_PRODUCTION_BUNDLE_V1" ||
+        required.iter().any(|key| meta[*key].as_str().map(str::is_empty).unwrap_or(true)) ||
+        incoming["overlay"].as_str().map(str::is_empty).unwrap_or(true) {
+        return Err("Incomplete production bundle.".into());
+    }
+    if let Some(old) = previous {
+        if old["meta"]["publishedCheckedAt"].as_str().unwrap_or("") > meta["publishedCheckedAt"].as_str().unwrap_or("") {
+            return Err("A newer production bundle is already stored. Refresh and retry.".into());
+        }
+    }
+    let base = incoming["snapshot"].as_str().filter(|v| !v.is_empty());
+    let index = incoming["index"].as_str().filter(|v| !v.is_empty());
+    let (base, index) = match (base, index) {
+        (Some(base), Some(index)) => (base, index),
+        (None, None) => {
+            let old = previous.ok_or("No matching workstation base snapshot. Run Sync Database from the dashboard.")?;
+            if old["meta"]["snapshotHmac"] != meta["snapshotHmac"] || old["meta"]["indexHmac"] != meta["indexHmac"] {
+                return Err("Workstation base differs from the browser. Run Sync Database from the dashboard.".into());
+            }
+            (old["snapshot"].as_str().ok_or("Missing prior snapshot")?, old["index"].as_str().ok_or("Missing prior index")?)
+        }
+        _ => return Err("Snapshot and index must be supplied together.".into()),
+    };
+    if !encrypted_envelope_matches(base,meta["snapshotHmac"].as_str()) ||
+       !encrypted_envelope_matches(index,meta["indexHmac"].as_str()) ||
+       !encrypted_envelope_matches(incoming["overlay"].as_str().unwrap_or(""),None) {
+        return Err("Encrypted production components do not match the manifest.".into());
+    }
+    Ok(serde_json::json!({"format":"NAIADD_PRODUCTION_BUNDLE_V1","meta":meta,
+        "snapshot":base,"index":index,"overlay":incoming["overlay"]}))
+}
+
+fn save_production_bundle(stream: TcpStream, request: &[u8]) {
+    let _guard = SURVEY_ARCHIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let result = (|| -> Result<bool,String> {
+        let input: Value = serde_json::from_slice(request_body(request)).map_err(|e| e.to_string())?;
+        let key = input["snapshotKey"].as_str().filter(|k| k.len()==128 && k.chars().all(|c| c.is_ascii_hexdigit()))
+            .ok_or("Invalid snapshot key.")?;
+        let previous = read_production_bundle().ok();
+        let bundle = merge_production_bundle(&input, previous.as_ref())?;
+        let fingerprint = bundle["meta"]["snapshotHmac"].as_str().ok_or("Missing snapshot fingerprint.")?;
+        production_key_entry(fingerprint)?.set_password(key).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
+        // The old complete bundle is still usable until the atomic rename.
+        atomic_json_write(&production_bundle_path(), &bytes).map_err(|e| e.to_string())?;
+        // Keep existing snapshot artifacts synchronized for legacy tools.
+        // They are not the authoritative restore source for the modern app.
+        let compatibility = (|| -> Result<(),String> {
+            let legacy = read_json(&snapshot_meta_path());
+            let matching = legacy.as_ref().map(|old|
+                old["snapshotHmac"] == bundle["meta"]["snapshotHmac"] &&
+                old["indexHmac"] == bundle["meta"]["indexHmac"]
+            ).unwrap_or(false) && snapshot_path().is_file() && snapshot_index_path().is_file();
+            if !matching {
+                atomic_json_write(&snapshot_path(), bundle["snapshot"].as_str().unwrap_or("").as_bytes()).map_err(|e| e.to_string())?;
+                atomic_json_write(&snapshot_index_path(), bundle["index"].as_str().unwrap_or("").as_bytes()).map_err(|e| e.to_string())?;
+            }
+            save_windows_snapshot_key(key)?;
+            atomic_json_write(&snapshot_meta_path(), &serde_json::to_vec(&bundle["meta"]).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        Ok(compatibility.is_ok())
+    })();
+    match result {
+        Ok(legacy) => write_json_response(stream, "HTTP/1.1 200 OK", &serde_json::json!({"ok":true,"legacyFilesSynced":legacy}).to_string()),
+        Err(error) => write_json_response(stream, "HTTP/1.1 500 Internal Server Error", &serde_json::json!({"ok":false,"error":error}).to_string()),
+    }
+}
+
+fn serve_production_info(stream: TcpStream, key_only: bool) {
+    if !production_bundle_path().is_file() {
+        write_json_response(stream, "HTTP/1.1 404 Not Found", r#"{"ok":false,"error":"No production bundle"}"#);
+        return;
+    }
+    let result = (|| -> Result<Value,String> {
+        let bundle = read_production_bundle()?;
+        if !key_only { return Ok(bundle["meta"].clone()); }
+        let fingerprint = bundle["meta"]["snapshotHmac"].as_str().ok_or("Missing snapshot fingerprint.")?;
+        let key = production_key_entry(fingerprint)?.get_password().map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({"snapshotKey":key,"snapshotHmac":fingerprint}))
+    })();
+    match result {
+        Ok(value) => write_json_response(stream, "HTTP/1.1 200 OK", &value.to_string()),
+        Err(error) => write_json_response(stream, "HTTP/1.1 500 Internal Server Error", &serde_json::json!({"ok":false,"error":error}).to_string()),
+    }
+}
+
+#[cfg(test)]
+mod production_bundle_tests {
+    use super::*;
+    fn envelope(hash: &str) -> String {
+        serde_json::json!({"format":"NAIADD_AES_256_CBC_HMAC_SHA256_V1","iv":"fixture","ciphertext":"fixture","hmac":hash}).to_string()
+    }
+    fn fixture(stamp: &str) -> Value {
+        serde_json::json!({"format":"NAIADD_PRODUCTION_BUNDLE_V1",
+            "meta":{"version":"v1","snapshotHmac":"base-hash","indexHmac":"index-hash",
+                "publishedCheckedAt":stamp,"dataRevision":"revision"},
+            "snapshot":envelope("base-hash"),"index":envelope("index-hash"),"overlay":envelope("overlay-hash"),
+            "snapshotKey":"not-persisted"})
+    }
+    #[test]
+    fn bundle_does_not_persist_secret_and_reuses_matching_base() {
+        let initial = merge_production_bundle(&fixture("2027-01-01"),None).unwrap();
+        assert!(initial.get("snapshotKey").is_none());
+        let mut next = fixture("2027-01-02");
+        next.as_object_mut().unwrap().remove("snapshot");
+        next.as_object_mut().unwrap().remove("index");
+        next["overlay"] = serde_json::json!(envelope("new-overlay-hash"));
+        let updated = merge_production_bundle(&next,Some(&initial)).unwrap();
+        assert_eq!(updated["snapshot"],serde_json::json!(envelope("base-hash")));
+        assert_eq!(updated["overlay"],serde_json::json!(envelope("new-overlay-hash")));
+        next["meta"]["indexHmac"] = serde_json::json!("wrong");
+        assert!(merge_production_bundle(&next,Some(&initial)).is_err());
+    }
+    #[test]
+    fn partial_or_older_bundle_does_not_replace_last_complete_bundle() {
+        let previous = merge_production_bundle(&fixture("2027-01-02"),None).unwrap();
+        assert!(merge_production_bundle(&fixture("2027-01-01"),Some(&previous)).is_err());
+        let mut next = fixture("2027-01-03");
+        next.as_object_mut().unwrap().remove("index");
+        assert!(merge_production_bundle(&next,Some(&previous)).is_err());
+        assert_eq!(previous["overlay"],serde_json::json!(envelope("overlay-hash")));
+    }
+}
+
 fn archive_json(dir: PathBuf, value: &Value) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
     let target = dir.join(format!("{}.json", sha256_hex(&bytes)));
@@ -2181,7 +2341,7 @@ fn handle_client(mut stream: TcpStream) {
     let method = parts.next().unwrap_or_default();
     let url_path = parts.next().unwrap_or_default();
 
-    if (url_path == "/survey-state" || url_path.starts_with("/survey-state?") || url_path == "/submission-archive" || url_path == "/submission-delivery" || url_path.starts_with("/submission-delivery?") || url_path == "/survey-archive-capabilities" || url_path == "/user-profile")
+    if (url_path == "/survey-state" || url_path.starts_with("/survey-state?") || url_path == "/submission-archive" || url_path == "/submission-delivery" || url_path.starts_with("/submission-delivery?") || url_path == "/survey-archive-capabilities" || url_path == "/user-profile" || url_path == PRODUCTION_BUNDLE_PATH || url_path == PRODUCTION_META_PATH || url_path == PRODUCTION_KEY_PATH)
         && !credential_request_allowed(&headers) {
         write_json_response(stream, "HTTP/1.1 403 Forbidden", r#"{"ok":false,"error":"Origin not allowed"}"#);
         return;
@@ -2581,6 +2741,19 @@ fn handle_client(mut stream: TcpStream) {
             theme_state_path(),
             THEME_STATE_FILENAME,
         );
+        return;
+    }
+
+    if method == "PUT" && url_path == PRODUCTION_BUNDLE_PATH {
+        save_production_bundle(stream, &request);
+        return;
+    }
+    if method == "GET" && url_path == PRODUCTION_BUNDLE_PATH {
+        serve_binary_file(stream, production_bundle_path(), "No synchronized production bundle is available.");
+        return;
+    }
+    if method == "GET" && (url_path == PRODUCTION_META_PATH || url_path == PRODUCTION_KEY_PATH) {
+        serve_production_info(stream, url_path == PRODUCTION_KEY_PATH);
         return;
     }
 

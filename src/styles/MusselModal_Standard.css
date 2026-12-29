@@ -1368,3 +1368,47 @@ thead .rowNumberCol {
   }
 }
 
+
+/* January modernization: the modal renders a bounded page, not the whole grid. */
+.musselModal {
+  display: flex !important;
+  flex-direction: column !important;
+  height: min(860px, calc(100dvh - 36px)) !important;
+  max-height: calc(100dvh - 36px) !important;
+  overflow: hidden !important;
+}
+.musselModalHeader, .musselModalToolbar, .musselModalActions, .musselGridPager { flex: 0 0 auto; }
+.musselReorderPanel { flex: 0 1 auto; min-height: 0; max-height: 24vh; overflow: auto; }
+.musselTableShell { flex: 1 1 auto; min-height: 0 !important; max-height: none !important; }
+.musselGridPager {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 7px;
+  padding: 7px 16px; border-bottom: 1px solid var(--vadma-border, #8a96a6);
+  color: var(--vadma-text, #f8fafc); font-size: .85rem;
+}
+.musselGridPager span { margin-right: auto; }
+.musselGridPager label { display: flex; align-items: center; gap: 6px; }
+.musselGridPager input {
+  width: 78px; min-width: 0; padding: 5px; border: 1px solid var(--vadma-border, #8a96a6);
+  border-radius: 6px; color: var(--vadma-text, #f8fafc); background: var(--vadma-card-bg, #1f232a);
+}
+.musselGridPager .musselSecondaryButton { padding: 5px 10px !important; min-height: 28px !important; }
+.musselModalTable td.musselFillCell { position: relative !important; overflow: visible !important; padding-right: 16px !important; }
+.musselFillGrip {
+  position: absolute; right: 1px; bottom: 1px; width: 17px; height: 17px;
+  border: 1px solid var(--vadma-accent-contrast, #152032); border-radius: 3px;
+  background: var(--vadma-accent, #ff9f43); color: var(--vadma-accent-contrast, #152032);
+  box-shadow: 0 1px 3px #0006; opacity: .75; z-index: 501; cursor: crosshair;
+  touch-action: none; user-select: none; padding: 0; margin: 0;
+}
+.musselFillGrip::after { content: "↧"; font-size: 12px; line-height: 14px; }
+.musselFillGrip:hover, .musselFillGrip:focus-visible, .musselFillGrip:active { opacity: 1; outline: 2px solid var(--vadma-accent, #ff9f43); }
+.musselModalTable td.musselFillPreview { box-shadow: inset 0 0 0 2px var(--vadma-accent, #ff9f43) !important; }
+.musselEntryWarning, .musselEntryError { margin: 4px 12px; padding: 8px 10px; border-radius: 7px; overflow-wrap: anywhere; flex: 0 1 auto; }
+.musselEntryWarning { color: var(--vadma-text, #f8fafc); border: 1px solid var(--vadma-accent, #d97706); }
+.musselEntryError { color: var(--vadma-text, #f8fafc); border: 1px solid #ec7777; max-height: 20vh; overflow: auto; }
+@media (max-width: 640px) {
+  .musselModal { height: calc(100dvh - 16px) !important; max-height: calc(100dvh - 16px) !important; }
+  .musselGridPager { padding: 5px 8px; gap: 4px; }
+  .musselFillGrip { width: 22px; height: 22px; }
+  .musselModalTable td.musselFillCell { padding-right: 22px !important; }
+}

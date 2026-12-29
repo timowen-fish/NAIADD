@@ -1,3 +1,4 @@
+import { getProductionRevision } from "./snapshotService";
 import type {
   AnalysisGrouping,
   AnalysisResult,
@@ -108,6 +109,7 @@ export function buildAnalysisCacheKey(
   const normalized = normalizeIdentity(identity);
 
   const signature = JSON.stringify({
+    productionRevision: getProductionRevision(),
     collectionIDs: normalized.collectionIDs,
     grouping: normalized.grouping,
     effortMethod: normalized.effortMethod,

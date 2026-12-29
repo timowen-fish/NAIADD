@@ -1,3 +1,4 @@
+import { useProductionRevision } from "../hooks/useProductionRevision";
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   CalendarDays,
@@ -47,7 +48,7 @@ import "leaflet/dist/leaflet.css";
 
 import {
   getCachedSnapshotMetadata,
-  readSnapshotRows,
+  readProductionRows,
 } from "../services/snapshotService";
 import {
   deleteSavedQueryData,
@@ -1870,12 +1871,9 @@ function FitMapToPoints({
 }
 
 export default function QueryDataPage() {
-  const snapshotMeta = useMemo(() => getCachedSnapshotMetadata(), []);
+  const snapshotCacheKey = useProductionRevision();
+  const snapshotMeta = getCachedSnapshotMetadata();
   const initialSession = useMemo(() => loadQueryDataSession(), []);
-  const snapshotCacheKey = useMemo(
-    () => JSON.stringify(snapshotMeta ?? null),
-    [snapshotMeta],
-  );
   const hasReusableCollectionCache =
     cachedCollectionPoints !== null &&
     cachedCollectionPointsKey === snapshotCacheKey;
@@ -1984,6 +1982,7 @@ export default function QueryDataPage() {
   const [surveyCollectionPoints, setSurveyCollectionPoints] = useState<CollectionMapPoint[]>([]);
   const [releaseCollectionPoints, setReleaseCollectionPoints] = useState<CollectionMapPoint[]>([]);
   const [releaseRecords, setReleaseRecords] = useState<DistributionRecord[]>([]);
+  const [releaseIndexReady,setReleaseIndexReady]=useState(false);
   const [collectionPoints, setCollectionPoints] = useState<
     CollectionMapPoint[]
   >(() =>
@@ -1998,6 +1997,7 @@ export default function QueryDataPage() {
   const [appliedMapPoints, setAppliedMapPoints] = useState<
     CollectionMapPoint[]
   >([]);
+  const [loadedRevision, setLoadedRevision] = useState(snapshotCacheKey);
   const [queryIndexReady, setQueryIndexReady] = useState(
     hasReusableCollectionCache,
   );
@@ -2156,6 +2156,9 @@ export default function QueryDataPage() {
     let cancelled = false;
 
     async function loadMapAndQueryData() {
+      setQueryIndexReady(false);
+      setHasAppliedMapQuery(false);
+      setAppliedMapPoints([]);
       if (!snapshotAvailable) {
         setMapLoadState("empty");
         setMapStatus("No cached NAIADD production snapshot is available.");
@@ -2166,7 +2169,7 @@ export default function QueryDataPage() {
       setMapStatus("Reading mapped sites from the cached NAIADD snapshot...");
 
       try {
-        const rows = await readSnapshotRows({
+        const rows = await readProductionRows({
           columns: [...MAP_SNAPSHOT_COLUMNS],
         });
 
@@ -2175,13 +2178,6 @@ export default function QueryDataPage() {
         const sites = buildInitialSitePoints(rows);
         setInitialSitePoints(sites);
 
-        if (sites.length === 0) {
-          setMapLoadState("empty");
-          setMapStatus(
-            "No rows with valid LatitudeDD/LongitudeDD or downstream coordinates were found.",
-          );
-          return;
-        }
 
         setMapLoadState("ready");
         setMapStatus(
@@ -2200,6 +2196,7 @@ export default function QueryDataPage() {
           cachedCollectionPointsKey === snapshotCacheKey
         ) {
           setSurveyCollectionPoints(cachedCollectionPoints);
+          setLoadedRevision(snapshotCacheKey);
           setQueryIndexReady(true);
           return;
         }
@@ -2211,7 +2208,8 @@ export default function QueryDataPage() {
         cachedCollectionPoints = points;
         cachedCollectionPointsKey = snapshotCacheKey;
         setSurveyCollectionPoints(points);
-        setQueryIndexReady(true);
+        setLoadedRevision(snapshotCacheKey);
+          setQueryIndexReady(true);
       } catch (error) {
         if (cancelled) return;
 
@@ -2242,6 +2240,7 @@ export default function QueryDataPage() {
         if (cancelled) return;
         setReleaseRecords(records);
         setReleaseCollectionPoints(buildReleaseCollectionPoints(records));
+        setReleaseIndexReady(true);
       })
       .catch((error) => {
         if (!cancelled) console.error("Unable to load Brian Release Database for Query Data.", error);
@@ -2329,10 +2328,11 @@ export default function QueryDataPage() {
   }, [availableSiteNames, deferredSiteSearchText]);
 
   useEffect(() => {
+    if ((dataSources.includes("survey") && (!queryIndexReady || loadedRevision!==snapshotCacheKey)) || (dataSources.includes("release") && !releaseIndexReady)) return;
     setSelectedSiteNames((current) =>
       current.filter((siteName) => availableSiteNames.includes(siteName)),
     );
-  }, [availableSiteNames]);
+  }, [availableSiteNames,dataSources,queryIndexReady,loadedRevision,snapshotCacheKey,releaseIndexReady]);
 
   const siteFilteredPoints = useMemo(() => {
     if (deferredSelectedSiteNames.length === 0) {
@@ -2382,12 +2382,13 @@ export default function QueryDataPage() {
   }, [availableWaterbodies, deferredWaterbodySearchText]);
 
   useEffect(() => {
+    if ((dataSources.includes("survey") && (!queryIndexReady || loadedRevision!==snapshotCacheKey)) || (dataSources.includes("release") && !releaseIndexReady)) return;
     setSelectedWaterbodies((current) =>
       current.filter((waterbody) =>
         availableWaterbodies.includes(waterbody),
       ),
     );
-  }, [availableWaterbodies]);
+  }, [availableWaterbodies,dataSources,queryIndexReady,loadedRevision,snapshotCacheKey,releaseIndexReady]);
 
   const standardFilteredPoints = useMemo(() => {
     if (deferredSelectedWaterbodies.length === 0) {
@@ -2436,6 +2437,7 @@ export default function QueryDataPage() {
   ]);
 
   useEffect(() => {
+    if ((dataSources.includes("survey") && (!queryIndexReady || loadedRevision!==snapshotCacheKey)) || (dataSources.includes("release") && !releaseIndexReady)) return;
     setCustomFilters((current) => {
       let changed = false;
       const next = { ...current };
@@ -2455,7 +2457,7 @@ export default function QueryDataPage() {
 
       return changed ? next : current;
     });
-  }, [activeCustomFilterFields, availableCustomValues]);
+  }, [activeCustomFilterFields,availableCustomValues,dataSources,queryIndexReady,loadedRevision,snapshotCacheKey,releaseIndexReady]);
 
   function filterCollectionPoints(
     session: QueryDataSession,
@@ -2542,7 +2544,7 @@ export default function QueryDataPage() {
     hasAppliedMapQuery ? shouldFitAppliedPoints : false;
 
   useEffect(() => {
-    if (mapLoadState !== "ready" || !hasAppliedMapQuery) return;
+    if (mapLoadState !== "ready" || !hasAppliedMapQuery || !queryIndexReady || loadedRevision !== snapshotCacheKey) return;
 
     const surveyIDs = appliedFilteredPoints
       .filter((point) => point.source === "survey")
@@ -2564,6 +2566,9 @@ export default function QueryDataPage() {
     hasAppliedMapQuery,
     mapLoadState,
     releaseRecords,
+    queryIndexReady,
+    loadedRevision,
+    snapshotCacheKey,
   ]);
 
   const currentQuerySession = getCurrentQuerySession();
@@ -2681,7 +2686,7 @@ export default function QueryDataPage() {
   function applyQueryToMap() {
     if (
       invalidDateRange ||
-      (dataSources.includes("survey") && (!snapshotAvailable || !queryIndexReady)) ||
+      (dataSources.includes("survey") && (!snapshotAvailable || !queryIndexReady || loadedRevision !== snapshotCacheKey)) ||
       dataSources.length === 0
     ) {
       return;
@@ -2697,7 +2702,7 @@ export default function QueryDataPage() {
   }
 
   function refineQueryToSite(point: CollectionMapPoint): void {
-    if (dataSources.includes("survey") && (!snapshotAvailable || !queryIndexReady)) {
+    if (dataSources.includes("survey") && (!snapshotAvailable || !queryIndexReady || loadedRevision !== snapshotCacheKey)) {
       return;
     }
 
@@ -3182,7 +3187,7 @@ export default function QueryDataPage() {
           <span>NAIADD Production Database</span>
           <strong>
             {snapshotAvailable
-              ? "Cached production snapshot is available."
+              ? "Locally synchronized production data is available."
               : "No cached NAIADD production snapshot is available."}
           </strong>
         </div>

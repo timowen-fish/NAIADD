@@ -60,20 +60,10 @@ function positiveQuantity(value: unknown): number | null {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
-function specimenRows(session: SurveySession): UnknownRecord[] {
+function specimenRows(session: SurveySession): Array<{ row: UnknownRecord; index: number }> {
   return Array.isArray(session.specimens)
-    ? session.specimens
-        .map(asRecord)
-        .filter((row) => {
-          const scientificName = cleanText(
-            row.ScientificName ?? row.scientificName,
-          );
-
-          return (
-            scientificName !== "" &&
-            scientificName !== "No Specimen"
-          );
-        })
+    ? session.specimens.map((value, index) => ({ row: asRecord(value), index }))
+      .filter(({ row }) => !["no specimen", "nofish"].includes(cleanText(row.ScientificName ?? row.scientificName).toLowerCase()))
     : [];
 }
 
@@ -255,7 +245,7 @@ export function validateSubmissionSession(
       });
     }
 
-    rows.forEach((row, index) => {
+    rows.forEach(({ row, index }) => {
       const rowNumber = index + 1;
       const scientificName = cleanText(
         row.ScientificName ?? row.scientificName,

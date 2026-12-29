@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import {
   loadAppliedQueryData,
+  APPLIED_QUERY_DATA_EVENT,
   type AppliedQueryData,
 } from "../services/queryDataSessionService";
 import {
@@ -120,7 +121,7 @@ function getIndexLabel(record: CollectionIndexRecord): string {
 }
 
 export default function RawDataPage() {
-  const [appliedQuery] = useState<AppliedQueryData | null>(() =>
+  const [appliedQuery, setAppliedQuery] = useState<AppliedQueryData | null>(() =>
     loadAppliedQueryData(),
   );
   const [matchingCollections, setMatchingCollections] = useState<
@@ -143,10 +144,17 @@ export default function RawDataPage() {
   const cancelExportRef = useRef(false);
 
   useEffect(() => {
+    const update=()=>{cancelExportRef.current=true;setAppliedQuery(loadAppliedQueryData());};
+    window.addEventListener(APPLIED_QUERY_DATA_EVENT,update);
+    return ()=>window.removeEventListener(APPLIED_QUERY_DATA_EVENT,update);
+  },[]);
+  useEffect(() => {
     let cancelled = false;
 
     async function loadIndex() {
       if (!appliedQuery) {
+        setMatchingCollections([]);
+        setRows([]);
         setLoadingIndex(false);
         return;
       }
@@ -383,10 +391,12 @@ export default function RawDataPage() {
               ? rows
               : await readCachedNaiaddSnapshotCollectionRows(target.CollectionID);
 
+          if (cancelExportRef.current) throw new Error("Export cancelled.");
           chunks.push(...rowsToCsvChunks(collectionRows, resolvedExportColumns));
           await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
         }
 
+        if (cancelExportRef.current) throw new Error("Export cancelled.");
         downloadCsv(
           exportScope === "selected"
             ? `${sanitizeFilePart(targets[0].CollectionID)}_${dateStamp}.csv`
@@ -407,6 +417,7 @@ export default function RawDataPage() {
               ? rows
               : await readCachedNaiaddSnapshotCollectionRows(target.CollectionID);
 
+          if (cancelExportRef.current) throw new Error("Export cancelled.");
           downloadCsv(
             `${sanitizeFilePart(target.CollectionID)}_${dateStamp}.csv`,
             [header, ...rowsToCsvChunks(collectionRows, resolvedExportColumns)],

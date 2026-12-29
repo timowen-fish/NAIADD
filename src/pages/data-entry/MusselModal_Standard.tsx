@@ -3,20 +3,17 @@ import {
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent,
 } from "react";
 import "../../styles/MusselModal_Standard.css";
 
-export type MusselStandardRow = {
-  BOVA: string;
-  ScientificName: string;
-  Quantity: number | null;
-  Size: string;
-  SexMaturity: string;
-  Condition: string;
-  QualAbundance: string;
-  SpecimenNotes: string;
-};
+import {
+  EDITOR_PAGE_SIZE, emptyMusselRow, fillMusselColumn, nextMussel, pageBounds, rowPage,
+  updateMusselField, retainMusselRows, incompleteRows,
+  type MusselStandardRow, type MusselField,
+} from "../../services/musselEntryModel";
+export type { MusselStandardRow } from "../../services/musselEntryModel";
 
 type SpeciesRecord = {
   BOVA?: string | number | null;
@@ -31,15 +28,14 @@ type DataEntryLists = {
 };
 
 type MusselModalStandardProps = {
-  activeRun: number;
-  activePass: number;
-  rows: MusselStandardRow[];
-  onRowsChange: (rows: MusselStandardRow[]) => void;
-  onSave: () => void;
+  runNumber: number;
+  passNumber: number;
+  groupLabel: string;
+  passLabel: string;
+  initialRows: MusselStandardRow[];
+  onSave: (rows: MusselStandardRow[]) => Promise<void>;
   onClose: () => void;
 };
-
-type MusselField = keyof MusselStandardRow;
 
 const FIELD_ORDER_STORAGE_KEY =
   "naiadd_mussel_standard_field_order_v1";
@@ -103,23 +99,10 @@ const fallbackQualAbundance = [
   "Abundant",
 ];
 
-function emptyRow(): MusselStandardRow {
-  return {
-    BOVA: "",
-    ScientificName: "",
-    Quantity: null,
-    Size: "",
-    SexMaturity: "",
-    Condition: "",
-    QualAbundance: "",
-    SpecimenNotes: "",
-  };
-}
-
 function uniqueClean(values?: string[]) {
   return Array.from(
     new Set(
-      (values || [])
+      (Array.isArray(values) ? values : [])
         .map((value) => String(value || "").trim())
         .filter(Boolean),
     ),
@@ -133,25 +116,6 @@ function cleanNonNegativeInteger(value: string) {
   return Math.max(0, parsed);
 }
 
-function rowHasData(row: MusselStandardRow) {
-  return row.ScientificName.trim() !== "";
-}
-
-function makeNextRow(source?: MusselStandardRow): MusselStandardRow {
-  if (!source) return emptyRow();
-
-  return {
-    BOVA: source.BOVA,
-    ScientificName: source.ScientificName,
-    Quantity: 1,
-    Size: "",
-    SexMaturity: source.SexMaturity,
-    Condition: source.Condition,
-    QualAbundance: source.QualAbundance,
-    SpecimenNotes: "",
-  };
-}
-
 function readSavedFieldOrder(): MusselField[] {
   try {
     const raw = localStorage.getItem(FIELD_ORDER_STORAGE_KEY);
@@ -160,9 +124,9 @@ function readSavedFieldOrder(): MusselField[] {
     const parsed = JSON.parse(raw) as string[];
     if (!Array.isArray(parsed)) return defaultFieldOrder;
 
-    const valid = parsed.filter((field): field is MusselField =>
+    const valid = [...new Set(parsed.filter((field): field is MusselField =>
       defaultFieldOrder.includes(field as MusselField),
-    );
+    ))];
 
     return [
       ...valid,
@@ -182,13 +146,55 @@ function readSavedDesktopMode() {
 }
 
 export default function MusselModalStandard({
-  activeRun,
-  activePass,
-  rows,
-  onRowsChange,
+  runNumber,
+  passNumber,
+  groupLabel,
+  passLabel,
+  initialRows,
   onSave,
   onClose,
 }: MusselModalStandardProps) {
+  // Keep live edits inside the modal. The surrounding survey and full preview
+  // do not rerender on every input event.
+  const [rows, setRows] = useState(() => initialRows.length ? initialRows : [emptyMusselRow()]);
+  const rowsRef = useRef(rows);
+  const [page, setPage] = useState(0);
+  const [jumpRow, setJumpRow] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const savingRef = useRef(false);
+  const dirtyRef = useRef(false);
+  const tableShell = useRef<HTMLDivElement>(null);
+  const fillRef = useRef<{ source: number; target: number; field: MusselField; pointerId: number; x: number; y: number; moved: boolean } | null>(null);
+  const [fillPreview, setFillPreview] = useState<{ source: number; target: number; field: MusselField } | null>(null);
+  const bounds = pageBounds(rows.length, page, EDITOR_PAGE_SIZE);
+  const partialCount = useMemo(() => incompleteRows(rows), [rows]);
+
+  function replaceRows(next: MusselStandardRow[]) {
+    if (next === rowsRef.current) return;
+    rowsRef.current = next;
+    dirtyRef.current = true;
+    setRows(next);
+  }
+
+  useEffect(() => {
+    const warn = (event: BeforeUnloadEvent) => {
+      if (dirtyRef.current || savingRef.current) { event.preventDefault(); event.returnValue = ""; }
+    };
+    const cancel = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && fillRef.current) { fillRef.current = null; setFillPreview(null); }
+    };
+    const stop = () => { fillRef.current = null; setFillPreview(null); };
+    window.addEventListener("beforeunload", warn);
+    window.addEventListener("keydown", cancel);
+    window.addEventListener("blur", stop);
+    return () => {
+      window.removeEventListener("beforeunload", warn);
+      window.removeEventListener("keydown", cancel);
+      window.removeEventListener("blur", stop);
+    };
+  }, []);
+
   const [species, setSpecies] = useState<SpeciesRecord[]>([]);
   const [lists, setLists] = useState<DataEntryLists>({});
   const [desktopEntryMode, setDesktopEntryMode] = useState(
@@ -266,7 +272,8 @@ export default function MusselModalStandard({
             "naiadd_mollusk_species_v1",
           );
           if (cached && !cancelled) {
-            setSpecies(JSON.parse(cached));
+            const parsed = JSON.parse(cached);
+            if (Array.isArray(parsed)) setSpecies(parsed.filter((record): record is SpeciesRecord => typeof record?.ScientificName === "string"));
           }
         } catch {
           // Custom scientific-name text remains available.
@@ -292,13 +299,19 @@ export default function MusselModalStandard({
   }, []);
 
   useEffect(() => {
-    if (!pendingFocus) return;
+    if (tableShell.current) tableShell.current.scrollTop = 0;
+  }, [bounds.page]);
 
+  useEffect(() => {
+    if (!pendingFocus) return;
     const key = `${pendingFocus.rowIndex}:${pendingFocus.field}`;
     const element = fieldRefs.current[key];
-    element?.focus({ preventScroll: true });
-    setPendingFocus(null);
-  }, [pendingFocus, rows.length]);
+    if (element) {
+      element.focus();
+      element.scrollIntoView({ block: "nearest", inline: "nearest" });
+      setPendingFocus(null);
+    }
+  }, [pendingFocus, bounds.page, rows.length]);
 
   const speciesByScientificName = useMemo(() => {
     const lookup = new Map<string, SpeciesRecord>();
@@ -320,143 +333,123 @@ export default function MusselModalStandard({
 
   function setFieldRef(rowIndex: number, field: MusselField) {
     return (element: HTMLElement | null) => {
-      fieldRefs.current[`${rowIndex}:${field}`] = element;
+      const key = `${rowIndex}:${field}`;
+      if (element) fieldRefs.current[key] = element;
+      else delete fieldRefs.current[key];
     };
   }
 
-  function updateRow(
-    rowIndex: number,
-    field: MusselField,
-    value: string | number | null,
-  ) {
-    onRowsChange(
-      rows.map((row, index) => {
-        if (index !== rowIndex) return row;
+  const conditionOptions = useMemo(() => ["", ...uniqueClean(lists.Condition?.length ? lists.Condition : fallbackCondition)], [lists.Condition]);
+  const sexOptions = useMemo(() => ["", ...uniqueClean(lists.SexMaturity?.length ? lists.SexMaturity : fallbackSexMaturity)], [lists.SexMaturity]);
+  const abundanceOptions = useMemo(() => ["", ...uniqueClean(lists.QualAbundance?.length ? lists.QualAbundance : fallbackQualAbundance)], [lists.QualAbundance]);
 
-        const updated = {
-          ...row,
-          [field]: value,
-        } as MusselStandardRow;
-
-        if (field === "ScientificName" && typeof value === "string") {
-          const match = speciesByScientificName.get(
-            value.trim().toLowerCase(),
-          );
-
-          updated.BOVA =
-            match?.BOVA === undefined || match?.BOVA === null
-              ? ""
-              : String(match.BOVA);
-
-          if (
-            value.trim() &&
-            (updated.Quantity === null ||
-              updated.Quantity === undefined)
-          ) {
-            updated.Quantity = 1;
-          }
-        }
-
-        return updated;
-      }),
-    );
+  function updateRow(rowIndex: number, field: MusselField, value: string | number | null) {
+    if (savingRef.current) return;
+    const match = field === "ScientificName" && typeof value === "string"
+      ? speciesByScientificName.get(value.trim().toLowerCase()) : undefined;
+    replaceRows(updateMusselField(rowsRef.current, rowIndex, field, value,
+      match?.BOVA == null ? undefined : String(match.BOVA)));
   }
 
   function commitScientificName(rowIndex: number, value: string) {
     const cleaned = value.trim();
-    const exact = scientificNames.find(
-      (name) => name.toLowerCase() === cleaned.toLowerCase(),
-    );
-
-    if (exact) {
-      updateRow(rowIndex, "ScientificName", exact);
-      return;
-    }
-
-    const startsWith = scientificNames.filter((name) =>
-      name.toLowerCase().startsWith(cleaned.toLowerCase()),
-    );
-
-    updateRow(
-      rowIndex,
-      "ScientificName",
-      startsWith.length === 1 ? startsWith[0] : value,
-    );
+    const exact = speciesByScientificName.get(cleaned.toLowerCase())?.ScientificName;
+    if (exact) { updateRow(rowIndex, "ScientificName", exact); return; }
+    const startsWith = cleaned ? scientificNames.filter(name => name.toLowerCase().startsWith(cleaned.toLowerCase())) : [];
+    updateRow(rowIndex, "ScientificName", startsWith.length === 1 ? startsWith[0] : value);
   }
 
-  function handleFieldKeyDown(
-    event: KeyboardEvent<HTMLInputElement | HTMLSelectElement>,
-    rowIndex: number,
-    field: MusselField,
-  ) {
-    if (!desktopEntryMode) return;
-    if (event.key !== "Enter" && event.key !== "Tab") return;
+  function focusCell(rowIndex: number, field: MusselField) {
+    setPage(rowPage(rowIndex));
+    setPendingFocus({ rowIndex, field });
+  }
 
+  function handleFieldKeyDown(event: ReactKeyboardEvent<HTMLInputElement | HTMLSelectElement>, rowIndex: number, field: MusselField) {
+    if (!desktopEntryMode || savingRef.current || !["Enter", "Tab"].includes(event.key)) return;
+    const column = fieldOrder.indexOf(field);
+    if (column < 0) return;
+    // Allow Shift+Tab to leave the top-left cell rather than trapping keyboard focus.
+    const backwards = event.shiftKey && event.key === "Tab";
+    if (backwards && rowIndex === 0 && column === 0) return;
     event.preventDefault();
-
-    const currentIndex = fieldOrder.indexOf(field);
-    if (currentIndex < 0) return;
-
-    let nextRowIndex = rowIndex;
-    let nextFieldIndex =
-      currentIndex + (event.shiftKey && event.key === "Tab" ? -1 : 1);
-
-    if (nextFieldIndex >= fieldOrder.length) {
-      nextRowIndex += 1;
-      nextFieldIndex = 0;
-    }
-
-    if (nextFieldIndex < 0) {
-      nextRowIndex -= 1;
-      nextFieldIndex = fieldOrder.length - 1;
-    }
-
-    if (nextRowIndex < 0) return;
-
-    const nextField = fieldOrder[nextFieldIndex];
-
-    if (nextRowIndex >= rows.length) {
-      onRowsChange([...rows, emptyRow()]);
-      setPendingFocus({ rowIndex: nextRowIndex, field: nextField });
-      return;
-    }
-
-    fieldRefs.current[`${nextRowIndex}:${nextField}`]?.focus({
-      preventScroll: true,
-    });
+    let nextIndex = rowIndex;
+    let nextField = column + (backwards ? -1 : 1);
+    if (nextField >= fieldOrder.length) { nextIndex++; nextField = 0; }
+    if (nextField < 0) { nextIndex--; nextField = fieldOrder.length - 1; }
+    if (nextIndex >= rowsRef.current.length) replaceRows([...rowsRef.current, emptyMusselRow()]);
+    focusCell(nextIndex, fieldOrder[nextField]);
   }
 
-  function addNewMussel() {
-    onRowsChange([...rows, emptyRow()]);
+  function addMussel(repeat: boolean) {
+    const result = nextMussel(rowsRef.current, repeat);
+    replaceRows(result.rows);
+    focusCell(result.index, result.field);
   }
-
-  function addNextMussel() {
-    const source = [...rows].reverse().find(rowHasData);
-    const nextIndex = rows.length;
-    onRowsChange([...rows, makeNextRow(source)]);
-    setPendingFocus({
-      rowIndex: nextIndex,
-      field: source ? "Quantity" : "ScientificName",
-    });
-  }
-
   function addRows(count: number) {
-    onRowsChange([
-      ...rows,
-      ...Array.from({ length: count }, () => emptyRow()),
-    ]);
+    // Preserve the current scroll position/page, even after allocating more rows.
+    replaceRows([...rowsRef.current, ...Array.from({ length: count }, emptyMusselRow)]);
   }
-
   function clearTable() {
-    if (
-      !window.confirm(
-        "Are you sure you want to clear this mussel table? This cannot be undone.",
-      )
-    ) {
-      return;
+    if (!window.confirm("Clear this mussel table? Your last saved pass is retained until you choose Save.")) return;
+    replaceRows([emptyMusselRow()]);
+    setPage(0);
+  }
+  function promptFill(source: number, field: MusselField) {
+    if (source >= rowsRef.current.length - 1 || savingRef.current) return;
+    const answer = window.prompt(`Fill ${fieldLabels[field]} from row ${source + 1} down to which row (through ${rowsRef.current.length})?`, String(Math.min(source + 2, rowsRef.current.length)));
+    if (answer === null) return;
+    const target = Number(answer) - 1;
+    if (!Number.isInteger(target) || target <= source || target >= rowsRef.current.length) {
+      window.alert("Enter a row number after the source and within this table."); return;
     }
-
-    onRowsChange([emptyRow()]);
+    replaceRows(fillMusselColumn(rowsRef.current, source, target, field));
+  }
+  function startFill(event: PointerEvent<HTMLButtonElement>, source: number, field: MusselField) {
+    if (savingRef.current || event.button !== 0) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    fillRef.current = { source, target: source, field, pointerId: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
+    setFillPreview({ source, target: source, field });
+  }
+  function moveFill(event: PointerEvent<HTMLButtonElement>) {
+    const fill = fillRef.current;
+    if (!fill || fill.pointerId !== event.pointerId) return;
+    if (Math.hypot(event.clientX - fill.x, event.clientY - fill.y) > 5) fill.moved = true;
+    const target = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>("[data-mussel-row][data-mussel-field]");
+    if (!target || target.dataset.musselField !== fill.field) return;
+    const index = Number(target.dataset.musselRow);
+    if (Number.isInteger(index) && index >= fill.source && index !== fill.target) {
+      fill.target = index;
+      setFillPreview({ source: fill.source, target: index, field: fill.field });
+    }
+  }
+  function endFill(event: PointerEvent<HTMLButtonElement>, cancelled = false) {
+    const fill = fillRef.current;
+    if (!fill || fill.pointerId !== event.pointerId) return;
+    fillRef.current = null;
+    setFillPreview(null);
+    if (cancelled) return;
+    if (fill.target > fill.source) replaceRows(fillMusselColumn(rowsRef.current, fill.source, fill.target, fill.field));
+    else if (!fill.moved) promptFill(fill.source, fill.field);
+  }
+  function closeEditor() {
+    if (savingRef.current) return;
+    if (dirtyRef.current && !window.confirm("Close without saving these changes? Your last saved pass will remain in the draft.")) return;
+    onClose();
+  }
+  async function saveEditor() {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    setSaveError("");
+    try {
+      await onSave(retainMusselRows(rowsRef.current));
+      dirtyRef.current = false;
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : "Pass could not be saved. Keep this table open and retry.");
+      savingRef.current = false;
+      setSaving(false);
+    }
   }
 
   function moveField(field: MusselField, direction: -1 | 1) {
@@ -535,14 +528,7 @@ export default function MusselModalStandard({
         <SelectCell
           inputRef={setFieldRef(rowIndex, field)}
           value={row.Condition}
-          options={[
-            "",
-            ...uniqueClean(
-              lists.Condition?.length
-                ? lists.Condition
-                : fallbackCondition,
-            ),
-          ]}
+          options={conditionOptions}
           onChange={(value) =>
             updateRow(rowIndex, field, value)
           }
@@ -558,14 +544,7 @@ export default function MusselModalStandard({
         <SelectCell
           inputRef={setFieldRef(rowIndex, field)}
           value={row.SexMaturity}
-          options={[
-            "",
-            ...uniqueClean(
-              lists.SexMaturity?.length
-                ? lists.SexMaturity
-                : fallbackSexMaturity,
-            ),
-          ]}
+          options={sexOptions}
           onChange={(value) =>
             updateRow(rowIndex, field, value)
           }
@@ -581,14 +560,7 @@ export default function MusselModalStandard({
         <SelectCell
           inputRef={setFieldRef(rowIndex, field)}
           value={row.QualAbundance}
-          options={[
-            "",
-            ...uniqueClean(
-              lists.QualAbundance?.length
-                ? lists.QualAbundance
-                : fallbackQualAbundance,
-            ),
-          ]}
+          options={abundanceOptions}
           onChange={(value) =>
             updateRow(rowIndex, field, value)
           }
@@ -617,7 +589,7 @@ export default function MusselModalStandard({
 
   return (
     <div className="musselModalOverlay">
-      <section className="musselModal">
+      <section className="musselModal" role="dialog" aria-modal="true" aria-label="Mussel entry">
         <style>{`
           .musselTableShell {
             overflow-x: auto;
@@ -718,8 +690,7 @@ export default function MusselModalStandard({
               Biological Observations
             </p>
             <h2>
-              Mussels for Sample Group {activeRun + 1} · Subsample{" "}
-              {activePass + 1}
+              Mussels for {groupLabel} {runNumber} · {passLabel} {passNumber}
             </h2>
             <p>
               Select the scientific name and enter the NAIADD
@@ -730,7 +701,7 @@ export default function MusselModalStandard({
           <button
             type="button"
             className="musselModalClose"
-            onClick={onClose}
+            onClick={closeEditor}
             aria-label="Close mussel entry modal"
           >
             ×
@@ -832,7 +803,16 @@ export default function MusselModalStandard({
           </section>
         )}
 
-        <div className="musselTableShell">
+        <div className="musselGridPager">
+          <span aria-live="polite">Rows {bounds.end ? bounds.start + 1 : 0}–{bounds.end} of {rows.length} · Page {bounds.page + 1} of {bounds.pageCount}</span>
+          <button type="button" className="musselSecondaryButton" disabled={bounds.page === 0 || saving} onClick={() => setPage(bounds.page - 1)}>Previous</button>
+          <button type="button" className="musselSecondaryButton" disabled={bounds.page + 1 >= bounds.pageCount || saving} onClick={() => setPage(bounds.page + 1)}>Next</button>
+          <label>Go to row <input type="number" min={1} max={rows.length} value={jumpRow} onChange={event => setJumpRow(event.target.value)} onKeyDown={event => {
+            if (event.key === "Enter") { event.preventDefault(); const n = Number(jumpRow); if (Number.isInteger(n) && n >= 1 && n <= rows.length) focusCell(n - 1, fieldOrder[0]); }
+          }} /></label>
+          <button type="button" className="musselSecondaryButton" disabled={saving || !Number.isInteger(Number(jumpRow)) || Number(jumpRow) < 1 || Number(jumpRow) > rows.length} onClick={() => focusCell(Number(jumpRow) - 1, fieldOrder[0])}>Go</button>
+        </div>
+        <div className="musselTableShell" ref={tableShell} aria-busy={saving}>
           <table className="musselModalTable">
             <thead>
               <tr>
@@ -846,35 +826,52 @@ export default function MusselModalStandard({
             </thead>
 
             <tbody>
-              {rows.map((row, rowIndex) => (
-                <tr key={rowIndex}>
+              {rows.slice(bounds.start, bounds.end).map((row, offset) => {
+                const rowIndex = bounds.start + offset;
+                return <tr key={rowIndex}>
                   <td className="rowNumberCol">
                     {rowIndex + 1}
                   </td>
                   {fieldOrder.map((field) => (
-                    <td key={field} className={fieldClassName(field)}>
+                    <td key={field} data-mussel-row={rowIndex} data-mussel-field={field}
+                      className={`${fieldClassName(field) ?? ""} musselFillCell${fillPreview?.field === field && rowIndex >= fillPreview.source && rowIndex <= fillPreview.target ? " musselFillPreview" : ""}`}>
                       {renderCell(row, rowIndex, field)}
+                      {field !== "BOVA" && row[field] !== null && String(row[field]).trim() !== "" && rowIndex < rows.length - 1 && (
+                        <button type="button" className="musselFillGrip" title="Drag down this column or click to fill through a row number"
+                          aria-label={`Fill ${fieldLabels[field]} down from row ${rowIndex + 1}`}
+                          onPointerDown={event => startFill(event, rowIndex, field)}
+                          onPointerMove={moveFill}
+                          onPointerUp={event => endFill(event)}
+                          onPointerCancel={event => endFill(event, true)}
+                          onLostPointerCapture={event => endFill(event, true)}
+                          onClick={event => { if (event.detail === 0) promptFill(rowIndex, field); }}
+                          disabled={saving} />
+                      )}
                     </td>
                   ))}
-                </tr>
-              ))}
+                </tr>;
+              })}
             </tbody>
           </table>
         </div>
 
+        {saveError && <p className="musselEntryError" role="alert">{saveError}</p>}
+        {partialCount > 0 && <p className="musselEntryWarning" role="status">{partialCount} partially entered row(s) without a scientific name. Saved drafts retain these rows, but complete them before submission.</p>}
         <footer className="musselModalActions">
           <div className="musselRowToolsLeft">
             <button
               type="button"
               className="musselSecondaryButton"
-              onClick={addNewMussel}
+              disabled={saving}
+              onClick={() => addMussel(false)}
             >
               + New Mussel
             </button>
             <button
               type="button"
               className="musselSecondaryButton nextFishButton"
-              onClick={addNextMussel}
+              disabled={saving}
+              onClick={() => addMussel(true)}
             >
               + Next Mussel
             </button>
@@ -884,6 +881,7 @@ export default function MusselModalStandard({
             <button
               type="button"
               className="musselSecondaryButton"
+              disabled={saving}
               onClick={() => addRows(50)}
             >
               + Add Rows
@@ -894,6 +892,7 @@ export default function MusselModalStandard({
             <button
               type="button"
               className="musselDangerButton"
+              disabled={saving}
               onClick={clearTable}
             >
               Clear Table
@@ -901,14 +900,15 @@ export default function MusselModalStandard({
             <button
               type="button"
               className="musselSaveButton"
-              onClick={onSave}
+              disabled={saving}
+              onClick={() => void saveEditor()}
             >
-              Save
+              {saving ? "Saving…" : "Save Pass Locally"}
             </button>
             <button
               type="button"
               className="musselCloseButton"
-              onClick={onClose}
+              onClick={closeEditor}
             >
               Close
             </button>
@@ -940,7 +940,7 @@ function ScientificNameCell({
   const search = value.trim().toLowerCase();
 
   const matches = useMemo(() => {
-    if (search.length < 2) return [];
+    if (!open || search.length < 2) return [];
 
     const startsWith = scientificNames.filter((name) =>
       name.toLowerCase().startsWith(search),
@@ -954,10 +954,9 @@ function ScientificNameCell({
     });
 
     return [...startsWith, ...contains].slice(0, 12);
-  }, [search, scientificNames]);
+  }, [open, search, scientificNames]);
 
   function selectName(name: string) {
-    onChange(name);
     onCommit(name);
     setOpen(false);
     setHighlightedIndex(0);
@@ -978,7 +977,7 @@ function ScientificNameCell({
           onChange(event.target.value);
         }}
         onBlur={(event) => {
-          window.setTimeout(() => setOpen(false), 120);
+          setOpen(false);
           onCommit(event.target.value);
         }}
         onKeyDown={(event) => {
@@ -1082,7 +1081,7 @@ function SelectCell({
       onKeyDown={onKeyDown}
       onChange={(event) => onChange(event.target.value)}
     >
-      {options.map((option) => (
+      {(value && !options.includes(value) ? [value, ...options] : options).map((option) => (
         <option
           key={option || "blank-option"}
           value={option}

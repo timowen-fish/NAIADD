@@ -55,6 +55,9 @@ export default function DataEntryWorkflow({
     loadNormalizedSession(profile.uid),
   );
   const activeSessionIdRef = useRef(session.id);
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const alreadySavedRef = useRef<SurveySession | null>(null);
   const [step, setStep] = useState<DataEntryStep>(
     () => session.currentStep,
   );
@@ -71,6 +74,10 @@ export default function DataEntryWorkflow({
 
   useEffect(() => {
     activeSessionIdRef.current = session.id;
+    if (alreadySavedRef.current === session) {
+      alreadySavedRef.current = null;
+      return;
+    }
     saveSurveySession(session);
   }, [session]);
 
@@ -292,8 +299,25 @@ export default function DataEntryWorkflow({
     setShowSpecimenSelector(true);
   }
 
-  function saveSpecimens(rows: MusselObservationTable[]): void {
-    update({ specimens: rows }, "review");
+  async function checkpointSpecimens(rows: MusselObservationTable[]): Promise<void> {
+    const current = sessionRef.current;
+    if (current.id !== session.id || current.currentStep !== "specimens") {
+      throw new Error("The active survey or workflow step changed. Return to the specimen grid before saving.");
+    }
+    // Write the complete committed pass/grid before navigation. Skip the
+    // normal state-effect save for this exact object to avoid double archives.
+    const saved = saveSurveySession({ ...current, specimens: rows });
+    alreadySavedRef.current = saved;
+    sessionRef.current = saved;
+    setSession(saved);
+    await flushLocalSurveyStorage(profile.uid);
+  }
+
+  async function saveSpecimens(rows: MusselObservationTable[]): Promise<void> {
+    await checkpointSpecimens(rows);
+    if (sessionRef.current.id === session.id && sessionRef.current.currentStep === "specimens") {
+      update({}, "review");
+    }
   }
 
   function handleSubmittedSurvey(confirmed: boolean): void {
@@ -307,6 +331,7 @@ export default function DataEntryWorkflow({
     draftMusselRows: session.specimens as MusselObservationTable[],
     onBack: returnToSpecimenSelector,
     onContinueToSaveDraft: saveSpecimens,
+    onSpecimensChanged: checkpointSpecimens,
   };
 
   return (
@@ -387,7 +412,7 @@ export default function DataEntryWorkflow({
         session.survey &&
         !showSpecimenSelector &&
         session.specimenFormType === "standard_mussel" && (
-          <StandardMusselProcessingStep {...specimenProps} />
+          <StandardMusselProcessingStep key={session.id} {...specimenProps} />
         )}
 
       {step === "specimens" &&
@@ -395,7 +420,7 @@ export default function DataEntryWorkflow({
         session.survey &&
         !showSpecimenSelector &&
         session.specimenFormType === "quads" && (
-          <QuadsStep {...specimenProps} />
+          <QuadsStep key={session.id} {...specimenProps} />
         )}
 
       {step === "specimens" &&
@@ -403,7 +428,7 @@ export default function DataEntryWorkflow({
         session.survey &&
         !showSpecimenSelector &&
         session.specimenFormType === "musselrama" && (
-          <MusselramaStep {...specimenProps} />
+          <MusselramaStep key={session.id} {...specimenProps} />
         )}
 
       {step === "specimens" &&

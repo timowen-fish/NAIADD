@@ -1,3 +1,4 @@
+import { getProductionRevision, PRODUCTION_DATA_EVENT } from "./snapshotService";
 import { auth } from "../firebase";
 
 export type QueryDataCoordinate = {
@@ -62,6 +63,7 @@ export type AppliedQueryData = {
   collectionIDs: string[];
   releaseRecords: AppliedReleaseRecord[];
   appliedAt: string;
+  productionRevision?: string;
 };
 
 export type SavedQueryData = {
@@ -544,6 +546,7 @@ export function saveAppliedQueryData(
     collectionIDs: [...new Set(collectionIDs.map((value) => value.trim()).filter(Boolean))],
     releaseRecords,
     appliedAt: new Date().toISOString(),
+    productionRevision: getProductionRevision(),
   };
 
   try {
@@ -567,6 +570,7 @@ export function loadAppliedQueryData(): AppliedQueryData | null {
 
     const candidate = JSON.parse(stored) as Partial<AppliedQueryData>;
     if (!candidate || typeof candidate !== "object") return null;
+    if (normalizeSession(candidate.session).dataSources.includes("survey") && candidate.productionRevision !== getProductionRevision()) return null;
 
     return {
       session: normalizeSession(candidate.session),
@@ -577,6 +581,7 @@ export function loadAppliedQueryData(): AppliedQueryData | null {
               Boolean(record && typeof record === "object" && typeof record.id === "string"),
           )
         : [],
+      productionRevision: candidate.productionRevision,
       appliedAt:
         typeof candidate.appliedAt === "string"
           ? candidate.appliedAt
@@ -586,4 +591,15 @@ export function loadAppliedQueryData(): AppliedQueryData | null {
     console.warn("Unable to load the applied Query Data result.", error);
     return null;
   }
+}
+
+
+// Saved query definitions are untouched. Only applied survey results must be
+// reapplied after the production revision changes.
+if (typeof window !== "undefined") {
+  let revision=getProductionRevision();
+  window.addEventListener(PRODUCTION_DATA_EVENT,()=>{
+    const next=getProductionRevision();
+    if(next!==revision){revision=next;window.dispatchEvent(new Event(APPLIED_QUERY_DATA_EVENT));}
+  });
 }

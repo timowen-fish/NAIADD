@@ -32,9 +32,11 @@ import {
 import {
   forceSyncSnapshot,
   getCachedSnapshotMetadata,
-  readSnapshotRows,
+  readProductionRows,
+  getProductionRevision,
 } from "../services/snapshotService";
 
+import { useProductionRevision } from "../hooks/useProductionRevision";
 import { loadBrianReleaseRecords } from "../services/distributionService";
 
 import "../styles/HomeDashboard.css";
@@ -126,6 +128,7 @@ const DASHBOARD_SNAPSHOT_COLUMNS = [
   "SurveyDate",
   "Taxa",
   "ScientificName",
+  "NoSpecimensObserved",
   "Condition",
   "Quantity",
   "SamplingMethod",
@@ -151,7 +154,8 @@ const EMPTY_DASHBOARD_SUMMARY: DashboardSummary = {
 
 let dashboardSnapshotRowsCache: AnyRecord[] | null = null;
 let dashboardSnapshotRowsPromise: Promise<AnyRecord[]> | null = null;
-
+let dashboardRowsRevision = "";
+let dashboardPromiseRevision = "";
 let dashboardReleaseRecordsPromise: ReturnType<typeof loadBrianReleaseRecords> | null = null;
 
 function loadDashboardReleaseRecordsOnce(): ReturnType<typeof loadBrianReleaseRecords> {
@@ -168,31 +172,17 @@ function loadDashboardReleaseRecordsOnce(): ReturnType<typeof loadBrianReleaseRe
 const APP_STARTUP_DATA_READY_EVENT = "naiadd:startup-data-ready";
 
 async function readDashboardSnapshotRowsOnce(): Promise<AnyRecord[]> {
-  if (dashboardSnapshotRowsCache) {
-    return dashboardSnapshotRowsCache;
-  }
-
-  if (!dashboardSnapshotRowsPromise) {
-    dashboardSnapshotRowsPromise = readSnapshotRows({
-      columns: [...DASHBOARD_SNAPSHOT_COLUMNS],
-    })
-      .then((rows) => {
-        dashboardSnapshotRowsCache = rows;
-        return rows;
-      })
-      .finally(() => {
-        dashboardSnapshotRowsPromise = null;
-      });
-  }
-
-  return dashboardSnapshotRowsPromise;
+  const revision=getProductionRevision();
+  if (dashboardSnapshotRowsCache && dashboardRowsRevision===revision) return dashboardSnapshotRowsCache;
+  if (dashboardSnapshotRowsPromise && dashboardPromiseRevision===revision) return dashboardSnapshotRowsPromise;
+  const request=readProductionRows({columns:[...DASHBOARD_SNAPSHOT_COLUMNS]});
+  dashboardSnapshotRowsPromise=request;dashboardPromiseRevision=revision;
+  try {
+    const rows=await request;
+    if (revision===getProductionRevision()) {dashboardSnapshotRowsCache=rows;dashboardRowsRevision=revision;}
+    return rows;
+  } finally {if(dashboardSnapshotRowsPromise===request)dashboardSnapshotRowsPromise=null;}
 }
-
-function setDashboardSnapshotRowsCache(rows: AnyRecord[]): void {
-  dashboardSnapshotRowsCache = rows;
-  dashboardSnapshotRowsPromise = null;
-}
-
 function getValue(row: AnyRecord, names: readonly string[]): unknown {
   for (const name of names) {
     const value = row[name];
@@ -323,9 +313,9 @@ function buildDashboardAnalytics(rows: AnyRecord[]): DashboardAnalytics {
         getValue(row, ["Waterbody", "SiteName", "LocDescription"]),
       ) || "Unknown Waterbody";
 
-    const species =
-      toText(getValue(row, ["ScientificName", "Taxa"])) ||
-      "Unknown Species";
+    const scientificName=toText(getValue(row,["ScientificName"]));
+    const species = row.NoSpecimensObserved===true || ["no specimen","nofish"].includes(scientificName.toLowerCase()) ?
+      "Unknown Species" : scientificName || "Unknown Species";
 
     const quantity = toMusselCount(
       getValue(row, ["Quantity", "Count", "Qty", "Number"]),
@@ -1019,13 +1009,14 @@ function SiteDistributionMap({
 }
 
 export default function HomeDashboard({ profile }: HomeDashboardProps) {
+  const databaseRevision = useProductionRevision();
   const [draftCount, setDraftCount] = useState(0);
   const [now, setNow] = useState(() => new Date());
   const [snapshotRows, setSnapshotRows] = useState<AnyRecord[]>(
-    () => dashboardSnapshotRowsCache ?? [],
+    () => dashboardRowsRevision===getProductionRevision() ? dashboardSnapshotRowsCache ?? [] : [],
   );
   const [snapshotState, setSnapshotState] = useState<SnapshotLoadState>(
-    () => (dashboardSnapshotRowsCache ? "ready" : "loading"),
+    () => (dashboardSnapshotRowsCache && dashboardRowsRevision===getProductionRevision() ? "ready" : "loading"),
   );
   const [snapshotStatus, setSnapshotStatus] = useState(() =>
     dashboardSnapshotRowsCache
@@ -1208,21 +1199,6 @@ export default function HomeDashboard({ profile }: HomeDashboardProps) {
 
     async function loadSnapshotFromCache() {
       try {
-        if (dashboardSnapshotRowsCache) {
-          const meta = getCachedSnapshotMetadata();
-
-          setSnapshotRows(dashboardSnapshotRowsCache);
-          setSnapshotState(
-            dashboardSnapshotRowsCache.length > 0 ? "ready" : "empty",
-          );
-          setSnapshotStatus(
-            dashboardSnapshotRowsCache.length > 0
-              ? `Production snapshot${meta?.version ? ` ${meta.version}` : ""} loaded.`
-              : "The cached production snapshot contained no dashboard records.",
-          );
-          return;
-        }
-
         setSnapshotState("loading");
         setSnapshotStatus("Loading cached NAIADD production snapshot...");
 
@@ -1237,7 +1213,7 @@ export default function HomeDashboard({ profile }: HomeDashboardProps) {
         setSnapshotState(rows.length > 0 ? "ready" : "empty");
         setSnapshotStatus(
           rows.length > 0
-            ? `Production snapshot${meta?.version ? ` ${meta.version}` : ""} loaded.`
+            ? `Production snapshot ${meta?.version ?? ""} loaded. ${meta?.publishedCheckedAt ? `Published data checked ${new Date(meta.publishedCheckedAt).toLocaleString()}.` : "Published deltas not yet synchronized; use Sync Database."}`
             : cachedMeta
               ? "The cached production snapshot contained no dashboard records."
               : 'No cached production database is available. Click "Sync Database" to download one.',
@@ -1262,7 +1238,7 @@ export default function HomeDashboard({ profile }: HomeDashboardProps) {
     return () => {
       loadState.cancelled = true;
     };
-  }, []);
+  }, [databaseRevision]);
 
   async function handleSnapshotRefresh() {
     try {
@@ -1271,11 +1247,7 @@ export default function HomeDashboard({ profile }: HomeDashboardProps) {
       setSnapshotStatus("Syncing NAIADD production database...");
 
       const result = await forceSyncSnapshot();
-      const rows = await readSnapshotRows({
-        columns: [...DASHBOARD_SNAPSHOT_COLUMNS],
-      });
-
-      setDashboardSnapshotRowsCache(rows);
+      const rows = await readDashboardSnapshotRowsOnce();
       setSnapshotRows(rows);
       setSnapshotState(rows.length > 0 ? "ready" : "empty");
       setSnapshotStatus(result.message);

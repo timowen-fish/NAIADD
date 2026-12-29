@@ -1,4 +1,4 @@
-import { readSnapshotRows } from "./snapshotService";
+import { readProductionRows } from "./snapshotService";
 
 export type DistributionCondition = "Live" | "Shell" | "Historic" | "Unknown";
 
@@ -53,6 +53,8 @@ const SNAPSHOT_COLUMNS = [
   "Longitude",
   "LatitudeDD",
   "LongitudeDD",
+  "DownstreamLat",
+  "DownstreamLong",
   "Condition",
   "Project",
   "Dataset",
@@ -62,7 +64,6 @@ const SNAPSHOT_COLUMNS = [
 ];
 
 let cachedStaticRecords: DistributionRecord[] | null = null;
-let cachedSpecies: DistributionSpecies[] | null = null;
 let cachedSpeciesReference: Map<string, DistributionSpecies> | null = null;
 
 function text(value: unknown): string {
@@ -72,7 +73,7 @@ function text(value: unknown): string {
 
 function first(row: JsonRecord, candidates: string[]): unknown {
   for (const candidate of candidates) {
-    if (candidate in row) return row[candidate];
+    if (candidate in row && row[candidate] !== null && row[candidate] !== undefined && row[candidate] !== "") return row[candidate];
   }
 
   return undefined;
@@ -210,6 +211,7 @@ function normalizeRecord(
       "Latitude",
       "latitude",
       "LatitudeDD",
+      "DownstreamLat",
       "LatDD",
       "ReleaseLatitude",
       "Lat",
@@ -221,6 +223,7 @@ function normalizeRecord(
       "Longitude",
       "longitude",
       "LongitudeDD",
+      "DownstreamLong",
       "LongDD",
       "ReleaseLongitude",
       "Lon",
@@ -265,9 +268,10 @@ function normalizeRecord(
   );
 
   return {
-    id:
-      text(first(row, ["TableID", "SpecimenID", "CollectionID"])) ||
-      `${sourceFile.replace(/\.rds$/i, "")}__${sourceRow}`,
+    id: sourceFile === "NAIADD_Snapshot.parquet"
+      ? `${text(first(row, ["TableID", "SpecimenID", "CollectionID"])) || "snapshot"}__${sourceRow}`
+      : text(first(row, ["TableID", "SpecimenID", "CollectionID"])) ||
+        `${sourceFile.replace(/\.rds$/i, "")}__${sourceRow}`,
     sourceRow,
     sourceFile,
     dataset: text(first(row, ["Dataset", "dataset"])) || group,
@@ -388,7 +392,7 @@ async function loadStaticRecords(): Promise<DistributionRecord[]> {
 }
 
 async function loadSnapshotRecords(): Promise<DistributionRecord[]> {
-  const rows = await readSnapshotRows({ columns: SNAPSHOT_COLUMNS });
+  const rows = await readProductionRows({ columns: SNAPSHOT_COLUMNS });
 
   return rows
     .map((row, index) =>
@@ -489,19 +493,20 @@ export async function loadDistributionRecords(): Promise<DistributionRecord[]> {
 export async function loadDistributionSpecies(
   records: DistributionRecord[],
 ): Promise<DistributionSpecies[]> {
-  if (cachedSpecies) return cachedSpecies;
 
   const speciesReference = await loadSpeciesReference();
-  const occurrenceKeys = new Set(
-    records.map((record) => bovaMatchKey(record.bova)).filter(Boolean),
-  );
+  const matches = new Map<string, DistributionSpecies>();
+  for (const record of records) {
+    const key=bovaMatchKey(record.bova);
+    if(!key || matches.has(key))continue;
+    const known=speciesReference.get(key);
+    if(known){matches.set(key,known);continue;}
+    if(record.scientificName && record.bova){
+      matches.set(key,{bova:record.bova,scientificName:record.scientificName,commonName:"",label:`${record.scientificName} (${record.bova})`});
+    }
+  }
+  return [...matches.values()].sort((left,right)=>left.scientificName.localeCompare(right.scientificName));
 
-  cachedSpecies = [...speciesReference.entries()]
-    .filter(([key]) => occurrenceKeys.has(key))
-    .map(([, species]) => species)
-    .sort((left, right) => left.scientificName.localeCompare(right.scientificName));
-
-  return cachedSpecies;
 }
 
 export function exportDistributionRecords(
