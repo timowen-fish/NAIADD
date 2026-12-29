@@ -32,6 +32,7 @@ export async function saveWorkstationProfile(
   try {
     const response = await fetch(OFFLINE_HELPER_USER_PROFILE_URL, {
       method: "PUT",
+      signal: AbortSignal.timeout(3000),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         format: "NAIADD_OFFLINE_USER_PROFILE_V1",
@@ -51,6 +52,7 @@ export async function loadWorkstationProfile(): Promise<UserProfile | null> {
   try {
     const response = await fetch(OFFLINE_HELPER_USER_PROFILE_URL, {
       cache: "no-store",
+      signal: AbortSignal.timeout(3000),
     });
 
     if (!response.ok) return null;

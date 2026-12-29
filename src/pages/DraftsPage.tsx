@@ -6,7 +6,7 @@ import type {
 } from "../types/surveySession";
 import type { SurveySubmission } from "../types/submission";
 import {
-  activateSurveyDraft,
+  flushLocalSurveyStorage,
   activateSurveyDraftDurably,
   createSurveyDraft,
   deleteSurveyDraft,
@@ -666,6 +666,7 @@ export default function DraftsPage({
 
     try {
       duplicateSurveyDraft(profile.uid, session.id);
+      await flushLocalSurveyStorage(profile.uid);
       setMessage(
         "Survey duplicated. The new copy is ready to edit.",
       );
@@ -688,7 +689,7 @@ export default function DraftsPage({
       record?.metadata.siteName ?? "this survey";
 
     const confirmed = window.confirm(
-      `Delete the saved survey for ${siteName}? This cannot be undone.`,
+      `Delete the saved survey for ${siteName}? The draft will be removed from the active list. Permanent archived copies are retained.`,
     );
 
     if (!confirmed) {
@@ -701,7 +702,8 @@ export default function DraftsPage({
 
     try {
       deleteSurveyDraft(profile.uid, session.id);
-      setMessage("Saved survey deleted.");
+      await flushLocalSurveyStorage(profile.uid);
+      setMessage("Saved survey removed from the draft list.");
       await refresh({ preserveMessages: true });
     } catch {
       setError("This saved survey could not be deleted.");
@@ -717,7 +719,7 @@ export default function DraftsPage({
 
     try {
       const session = createSurveyDraft(profile.uid);
-      activateSurveyDraft(profile.uid, session.id);
+      await activateSurveyDraftDurably(profile.uid, session.id);
       routeToDataEntry();
     } catch {
       setError("A new survey could not be created.");

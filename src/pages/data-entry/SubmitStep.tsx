@@ -1,7 +1,10 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { auth } from "../../firebase";
 import { submitSurvey } from "../../services/submissionService";
-import { saveSurveySession } from "../../services/surveySessionService";
+import {
+  saveSurveySession, flushLocalSurveyStorage, flushSurveyStateBackup,
+} from "../../services/surveySessionService";
+import { downloadSurveyFile } from "../../services/surveyFileService";
 import type {
   SubmissionValidationIssue,
   SurveySubmission,
@@ -132,6 +135,10 @@ export default function SubmitStep({
     useState<ScreenState>("ready");
   const [stage, setStage] = useState<Stage>("package");
   const [message, setMessage] = useState("");
+  const [draftVerified, setDraftVerified] = useState(false);
+  const [physicalBackupPending, setPhysicalBackupPending] = useState(false);
+  const [fileMessage, setFileMessage] = useState("");
+  const inFlight = useRef(false);
   const [submission, setSubmission] =
     useState<SurveySubmission | null>(null);
   const [warnings, setWarnings] = useState<
@@ -226,93 +233,89 @@ export default function SubmitStep({
     ]),
   );
 
-  async function saveDraft(): Promise<void> {
-    setScreenState("saving");
-    setMessage("");
-    setWarnings([]);
-
+  function exportSurvey(): void {
     try {
-      saveSurveySession({
-        ...session,
-        currentStep: "submit",
-      });
-
-      await delay(300);
-
-      setMessage(
-        `Draft saved ${formatDateTime(
-          new Date().toISOString(),
-        )}.`,
-      );
-      setScreenState("saved");
+      downloadSurveyFile(session);
+      setFileMessage("Survey file download requested. Check your Downloads folder.");
     } catch (error) {
-      setMessage(
-        error instanceof Error
-          ? error.message
-          : "The draft could not be saved.",
-      );
-      setScreenState("failed");
+      setFileMessage(error instanceof Error ? error.message : "Unable to export survey file.");
     }
   }
 
-  async function submitToDba(): Promise<void> {
+  async function saveDraft(): Promise<void> {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setScreenState("saving");
     setMessage("");
     setWarnings([]);
-
-    saveSurveySession({
-      ...session,
-      currentStep: "submit",
-    });
-
-    if (!navigator.onLine) {
-      setScreenState("offline");
-      return;
-    }
-
-    const currentUser = auth.currentUser;
-
-    if (!currentUser) {
-      setMessage(
-        "Your sign-in session is no longer available. Sign in again before submitting.",
-      );
+    setDraftVerified(false);
+    try {
+      saveSurveySession({ ...session, currentStep: "submit" });
+      await flushLocalSurveyStorage(session.ownerUid);
+      setDraftVerified(true);
+      const archived = await flushSurveyStateBackup(session.ownerUid);
+      setPhysicalBackupPending(!archived);
+      setMessage(archived
+        ? `Draft saved locally and archived by the Offline Helper at ${formatDateTime(new Date().toISOString())}.`
+        : "Draft saved in this browser. Permanent JSON backup is pending; start or update the Offline Helper, or download a survey file.");
+      setScreenState("saved");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "The draft could not be saved.");
       setScreenState("failed");
-      return;
-    }
+    } finally { inFlight.current = false; }
+  }
 
+  async function submitToDba(): Promise<void> {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setMessage("");
+    setWarnings([]);
+    setDraftVerified(false);
+    setPhysicalBackupPending(false);
     setScreenState("submitting");
     setStage("package");
 
     try {
-      await delay(250);
+      const saved = saveSurveySession({ ...session, currentStep: "submit" });
+      await flushLocalSurveyStorage(session.ownerUid);
+      setDraftVerified(true);
+
+      if (!navigator.onLine) {
+        setPhysicalBackupPending(!(await flushSurveyStateBackup(session.ownerUid)));
+        setScreenState("offline");
+        return;
+      }
+      const currentUser = auth.currentUser;
+      if (!currentUser) {
+        setMessage("Your sign-in session is no longer available. Sign in again before submitting.");
+        setScreenState("failed");
+        return;
+      }
+
+      await delay(100);
       setStage("validate");
-
-      await delay(250);
+      await delay(100);
       setStage("queue");
-
       const result = await submitSurvey({
-        session: {
-          ...session,
-          currentStep: "submit",
-        },
+        session: saved,
         submitter: {
           uid: currentUser.uid,
           email: currentUser.email ?? "",
           displayName: currentUser.displayName ?? "",
         },
       });
+      setPhysicalBackupPending(result.physicalBackupPending ?? false);
 
       if (!result.ok) {
         if (result.code === "offline") {
           setScreenState("offline");
           return;
         }
-
         setWarnings(result.warnings);
-        setMessage(
-          result.code === "validation-failed"
-            ? validationMessage(result.errors)
-            : result.message,
-        );
+        const technical = result.cause instanceof Error ? result.cause.message : "";
+        setMessage(result.code === "validation-failed"
+          ? validationMessage(result.errors)
+          : `${result.message}${technical ? " Details: " + technical : ""}`);
         setScreenState("failed");
         return;
       }
@@ -321,14 +324,22 @@ export default function SubmitStep({
       setWarnings(result.warnings);
       setScreenState("success");
     } catch (error) {
-      setMessage(
-        error instanceof Error
-          ? error.message
-          : "The submission could not be added to the DBA queue.",
-      );
+      setMessage(error instanceof Error ? error.message : "The submission could not be added to the DBA queue.");
       setScreenState("failed");
-    }
+    } finally { inFlight.current = false; }
   }
+
+  const backupNotice = physicalBackupPending && (
+    <p role="status" className="submitAuditNote">
+      Permanent workspace backup is pending. The local browser backup is retained and will retry when the updated Offline Helper is available.
+    </p>
+  );
+  const fileAction = (
+    <>
+      <button type="button" className="submitSecondaryButton" onClick={exportSurvey}>Save Survey Locally</button>
+      {fileMessage && <p role="status" className="submitAuditNote">{fileMessage}</p>}
+    </>
+  );
 
   if (screenState === "submitting") {
     const progress =
@@ -454,9 +465,10 @@ export default function SubmitStep({
           </div>
 
           <p className="submitAuditNote">
-            Firestore queue record created. Starting a new survey
-            will remove this completed survey from local drafts.
+            Firestore acknowledged the queue write. Starting a new survey removes the draft from the active list, not the permanent archives.
           </p>
+          {backupNotice}
+          {fileAction}
         </section>
       </main>
     );
@@ -495,6 +507,8 @@ export default function SubmitStep({
               Return to Review
             </button>
           </div>
+          {backupNotice}
+          {fileAction}
         </section>
       </main>
     );
@@ -508,10 +522,11 @@ export default function SubmitStep({
           <p className="submitKicker">
             Submission Not Completed
           </p>
-          <h2>No survey data was lost</h2>
+          <h2>{draftVerified ? "Your draft is saved" : "Local backup could not be verified"}</h2>
           <p>
-            NAIADD kept the survey saved locally. Correct any listed
-            issues, retry, or return to the review page.
+            {draftVerified
+              ? "The draft was verified in browser storage before the attempt. Correct any listed issues or retry."
+              : "Keep this page open. Download a survey JSON file before leaving or retrying."}
           </p>
 
           {message && (
@@ -545,6 +560,8 @@ export default function SubmitStep({
               Return to Review
             </button>
           </div>
+          {backupNotice}
+          {fileAction}
         </section>
       </main>
     );
@@ -653,6 +670,19 @@ export default function SubmitStep({
           </button>
         </section>
 
+        <section className="submitChoiceCard">
+          <div className="submitChoiceIcon">↓</div>
+          <p className="submitKicker">Portable backup</p>
+          <h3>Save Survey Locally</h3>
+          <p>Download a single JSON file with the complete survey. Import it from the Review step to resume.</p>
+          <ul>
+            <li>Includes location, survey information, and specimen rows</li>
+            <li>Works without the Offline Helper</li>
+          </ul>
+          <button type="button" className="submitSecondaryAction" onClick={exportSurvey}>Save Survey Locally</button>
+          {fileMessage && <p role="status">{fileMessage}</p>}
+        </section>
+
         <section className="submitChoiceCard primary">
           <div className="submitChoiceIcon">⇧</div>
           <p className="submitKicker">Completed Survey</p>
@@ -671,6 +701,7 @@ export default function SubmitStep({
           <button
             type="button"
             className="submitPrimaryAction"
+            disabled={screenState === "saving"}
             onClick={submitToDba}
           >
             Submit Survey
@@ -683,8 +714,7 @@ export default function SubmitStep({
         <div>
           <strong>Your survey is automatically saved</strong>
           <p>
-            Closing the app or losing connectivity will not erase
-            the current local survey session.
+            Saved workflow sections stay in browser storage. The updated Offline Helper also maintains permanent workspace archives. Download a survey file for an independent copy.
           </p>
         </div>
       </section>

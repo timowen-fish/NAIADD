@@ -17,6 +17,10 @@ import {
   saveWorkstationProfile,
   synchronizeUserState,
 } from "./services/userSyncService";
+import {
+  initializeSurveyStorage, flushLocalSurveyStorage, flushSurveyStateBackup,
+  hasUnsavedSurveyStorage, SURVEY_STORAGE_FAILED_EVENT,
+} from "./services/surveySessionService";
 import { initializeVadmaTheme } from "./theme/themeService";
 import type { UserProfile } from "./types/user";
 import { auth, authPersistenceReady } from "./firebase";
@@ -37,7 +41,7 @@ function isLocalHelperApp(): boolean {
 }
 
 async function requestImmediateOfflineAppSync(): Promise<void> {
-  if (!navigator.onLine) return;
+  if (import.meta.env.DEV || !navigator.onLine) return;
 
   try {
     await fetch(OFFLINE_HELPER_UPDATE_URL, {
@@ -68,6 +72,8 @@ function getFriendlyAuthError(error: unknown): string {
       return "A network error occurred. Check your connection and try again.";
     case "permission-denied":
       return "Firestore denied access to the user profile.";
+    case "naiadd/survey-storage":
+      return "Survey storage could not be initialized. Do not clear browser storage; check the Offline Helper or contact NAIADD support.";
     default:
       return "Unable to complete the request. Please try again.";
   }
@@ -76,6 +82,42 @@ function getFriendlyAuthError(error: unknown): string {
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [surveyStorageFailed, setSurveyStorageFailed] = useState(false);
+
+  useEffect(() => {
+    const warn = () => setSurveyStorageFailed(true);
+    window.addEventListener(SURVEY_STORAGE_FAILED_EVENT, warn);
+    return () => window.removeEventListener(SURVEY_STORAGE_FAILED_EVENT, warn);
+  }, []);
+
+  useEffect(() => {
+    if (!userProfile) return;
+    const retry = async () => {
+      // The helper can start after the browser. Re-establish its workstation
+      // profile before replaying the durable local backup outbox.
+      const archived = await flushSurveyStateBackup(userProfile.uid);
+      if (!archived && auth.currentUser?.uid === userProfile.uid) {
+        await saveWorkstationProfile(userProfile);
+        await flushSurveyStateBackup(userProfile.uid);
+      }
+    };
+    const request = () => { void retry().catch(console.warn); };
+    const warnBeforeClose = (event: BeforeUnloadEvent) => {
+      if (!hasUnsavedSurveyStorage(userProfile.uid)) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warnBeforeClose);
+    window.addEventListener("focus", request);
+    window.addEventListener("online", request);
+    const timer = window.setInterval(request, 30_000);
+    return () => {
+      window.removeEventListener("beforeunload", warnBeforeClose);
+      window.removeEventListener("focus", request);
+      window.removeEventListener("online", request);
+      window.clearInterval(timer);
+    };
+  }, [userProfile]);
   const [activeSection, setActiveSection] =
     useState<AppRouteId>("dashboard");
   const [pendingSection, setPendingSection] =
@@ -124,11 +166,13 @@ export default function App() {
 
       const profile = await loadWorkstationProfile();
 
-      if (!profile || !profile.active) {
+      if (!profile || !profile.active || (auth.currentUser && auth.currentUser.uid !== profile.uid)) {
         return false;
       }
 
+      await initializeSurveyStorage(profile.uid);
       if (!cancelled) {
+        setSurveyStorageFailed(false);
         setUser(null);
         setUserProfile(profile);
         setOfflineWorkstationSession(true);
@@ -152,10 +196,13 @@ export default function App() {
           if (nextUser) {
             try {
               const profile = await ensureUserProfile(nextUser);
+              if (cancelled || auth.currentUser?.uid !== profile.uid) return;
+              await saveWorkstationProfile(profile);
+              await initializeSurveyStorage(profile.uid);
 
-              if (!cancelled) {
+              if (!cancelled && auth.currentUser?.uid === profile.uid) {
+                setSurveyStorageFailed(false);
                 setUserProfile(profile);
-                void saveWorkstationProfile(profile);
                 void synchronizeUserState(profile);
               }
             } catch (profileError) {
@@ -390,6 +437,12 @@ export default function App() {
     setError("");
 
     try {
+      if (userProfile) {
+        try { await flushLocalSurveyStorage(userProfile.uid); }
+        catch {
+          if (!window.confirm("Survey storage could not be verified. Save a survey JSON file before signing out. Sign out anyway?")) return;
+        }
+      }
       if (!offlineWorkstationSession) {
         await logout();
       }
@@ -441,6 +494,11 @@ export default function App() {
 
   return (
     <>
+      {surveyStorageFailed && (
+        <div role="alert" style={{ background: "#8c1e25", color: "#fff", padding: "12px 18px", fontWeight: 600 }}>
+          Survey storage could not be verified. Keep this page open and use Save Survey Locally to download a JSON copy before leaving.
+        </div>
+      )}
       <AppShell
         profile={userProfile}
         email={user?.email ?? userProfile.email}

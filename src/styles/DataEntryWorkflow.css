@@ -3,3 +3,8 @@
 .workflow-step-strip{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin-bottom:20px}.workflow-step-strip button{display:flex;align-items:center;justify-content:center;gap:8px;border:1px solid rgba(255,255,255,.1);border-radius:12px;padding:11px 8px;background:rgba(255,255,255,.04);color:inherit;font-weight:800;cursor:pointer}.workflow-step-strip button.active{background:color-mix(in srgb,var(--vadma-accent,#ff9f43) 24%,transparent);border-color:var(--vadma-accent,#ff9f43)}
 .workflow-placeholder{min-height:330px;display:grid;place-items:center;align-content:center;text-align:center;border:1px solid rgba(255,255,255,.1);border-radius:18px;background:rgba(255,255,255,.035);padding:32px}.workflow-placeholder>span{font-size:3rem}.workflow-placeholder h2{margin:12px 0 4px}.workflow-placeholder p{max-width:620px;opacity:.7}
 @media(max-width:800px){.workflow-header{align-items:stretch;flex-direction:column}.workflow-step-strip{grid-template-columns:1fr}.workflow-step-strip button{justify-content:flex-start}}
+
+.workflow-import{margin-top:24px;padding:24px;border-radius:18px;border:1px solid var(--vadma-border,rgba(128,128,128,.25));background:var(--vadma-surface,rgba(128,128,128,.06));color:var(--vadma-text,inherit)}
+.workflow-import h2{margin:0 0 8px;font-size:1.3rem}.workflow-import p{margin:8px 0 16px;color:var(--vadma-text-muted,inherit)}
+.workflow-import-button{display:flex;flex-wrap:wrap;align-items:center;gap:12px;font-weight:700;cursor:pointer}
+.workflow-import-button input{max-width:100%;color:inherit}

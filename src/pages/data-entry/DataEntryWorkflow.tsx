@@ -19,10 +19,13 @@ import {
   createSurveySession,
   deleteSurveyDraft,
   loadSurveySession,
+  getSurveyDraft,
+  flushLocalSurveyStorage,
   saveSurveySession,
   WORKFLOW_SESSION_EVENT,
   WORKFLOW_STEP_EVENT,
 } from "../../services/surveySessionService";
+import { parseSurveyFile } from "../../services/surveyFileService";
 import "../../styles/DataEntryWorkflow.css";
 
 const steps: Array<{ id: DataEntryStep; label: string }> = [
@@ -53,15 +56,18 @@ export default function DataEntryWorkflow({
   );
   const activeSessionIdRef = useRef(session.id);
   const [step, setStep] = useState<DataEntryStep>(
-    () => loadNormalizedSession(profile.uid).currentStep,
+    () => session.currentStep,
   );
   const [showSpecimenSelector, setShowSpecimenSelector] = useState(
-    () => !loadNormalizedSession(profile.uid).specimenFormType,
+    () => !session.specimenFormType,
   );
   const [pendingSpecimenType, setPendingSpecimenType] =
     useState<SpecimenFormType | null>(
-      () => loadNormalizedSession(profile.uid).specimenFormType ?? null,
+      () => session.specimenFormType ?? null,
     );
+
+  const [importBusy, setImportBusy] = useState(false);
+  const [importMessage, setImportMessage] = useState("");
 
   useEffect(() => {
     activeSessionIdRef.current = session.id;
@@ -205,6 +211,34 @@ export default function DataEntryWorkflow({
     [session],
   );
 
+  async function importSurveyFile(file: File): Promise<void> {
+    setImportBusy(true);
+    setImportMessage("");
+    try {
+      const imported = parseSurveyFile(JSON.parse(await file.text()), profile.uid);
+      if ((getSurveyDraft(profile.uid, imported.id) || imported.id === session.id) &&
+          !window.confirm("A survey with this ID already exists. Replace its contents with the imported file? Existing archived versions will be retained.")) return;
+      if (imported.id !== session.id && !window.confirm("Open this imported survey? The current survey will remain in Drafts.")) return;
+      await flushLocalSurveyStorage(profile.uid);
+      activeSessionIdRef.current = imported.id;
+      let saved: SurveySession;
+      try {
+        saved = saveSurveySession(imported);
+        await flushLocalSurveyStorage(profile.uid);
+      } catch (error) {
+        activeSessionIdRef.current = session.id;
+        throw error;
+      }
+      setSession(saved);
+      setStep("review");
+      setPendingSpecimenType(saved.specimenFormType);
+      setShowSpecimenSelector(!saved.specimenFormType);
+      setImportMessage("Survey imported and saved on this device. Review its contents before submitting.");
+    } catch (error) {
+      setImportMessage(error instanceof Error ? error.message : "Unable to import this survey file.");
+    } finally { setImportBusy(false); }
+  }
+
   function newSurvey(): void {
     const confirmed = window.confirm(
       "Start a new survey? Your current survey will remain available on the Drafts page.",
@@ -281,7 +315,7 @@ export default function DataEntryWorkflow({
         <div>
           <p>Data Entry</p>
           <h1>{steps.find((item) => item.id === step)?.label}</h1>
-          <span>Automatically saved on this device</span>
+          <span>Completed workflow sections saved on this device</span>
         </div>
 
         <button type="button" onClick={newSurvey}>
@@ -387,12 +421,30 @@ export default function DataEntryWorkflow({
 
       {step === "review" && (
         <ReviewStep
+          key={`${session.id}:${session.updatedAt}`}
           session={session}
           onEditLocation={() => goToStep("location")}
           onEditSurvey={() => goToStep("survey")}
           onEditSpecimens={() => goToStep("specimens")}
           onContinue={() => goToStep("submit")}
         />
+      )}
+
+      {step === "review" && (
+        <section className="workflow-import">
+          <h2>Import Survey File</h2>
+          <p>Restore a NAIADD survey JSON downloaded from Submit or the permanent Drafts archive.</p>
+          <label className="workflow-import-button">
+            Choose Survey File
+            <input type="file" accept=".json,application/json" disabled={importBusy}
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = "";
+                if (file) void importSurveyFile(file);
+              }} />
+          </label>
+          <p role="status">{importBusy ? "Importing survey…" : importMessage}</p>
+        </section>
       )}
 
       {step === "submit" && (

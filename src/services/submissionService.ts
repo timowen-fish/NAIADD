@@ -2,6 +2,7 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   query,
@@ -12,6 +13,7 @@ import {
 } from "firebase/firestore";
 import { auth, db } from "../firebase";
 import type { SurveySession } from "../types/surveySession";
+import { archiveSubmissionLocally } from "./surveySessionService";
 import {
   SUBMISSION_SCHEMA_VERSION,
   type SubmissionBuildInput,
@@ -504,6 +506,7 @@ function failure(
     errors?: SubmissionValidationIssue[];
     warnings?: SubmissionValidationIssue[];
     cause?: unknown;
+    physicalBackupPending?: boolean;
   },
 ): SubmitSurveyResult {
   return {
@@ -512,6 +515,7 @@ function failure(
     message,
     errors: options?.errors ?? [],
     warnings: options?.warnings ?? [],
+    physicalBackupPending: options?.physicalBackupPending,
     ...(options?.cause !== undefined
       ? { cause: options.cause }
       : {}),
@@ -623,6 +627,17 @@ export async function submitSurvey(
     submission.metadata.submissionId,
   );
 
+  let physicalBackupPending: boolean;
+  try {
+    physicalBackupPending = !(await archiveSubmissionLocally(submission));
+  } catch (error) {
+    return failure(
+      "local-backup-failed",
+      "Submission was not sent because its permanent local backup could not be recorded. Export your survey JSON before retrying.",
+      { warnings, cause: error },
+    );
+  }
+
   try {
     /*
      * Write first.
@@ -655,6 +670,7 @@ export async function submitSurvey(
       ok: true,
       submission,
       submissionId: submission.metadata.submissionId,
+      physicalBackupPending,
       warnings,
     };
   } catch (error) {
@@ -668,7 +684,7 @@ export async function submitSurvey(
      */
     if (code === "permission-denied") {
       try {
-        const existingSnapshot = await getDoc(submissionRef);
+        const existingSnapshot = await getDocFromServer(submissionRef);
 
         if (existingSnapshot.exists()) {
           const existing = documentSubmission(existingSnapshot.data());
@@ -683,6 +699,7 @@ export async function submitSurvey(
               ok: true,
               submission: existing,
               submissionId: existing.metadata.submissionId,
+              physicalBackupPending,
               warnings:
                 existing.processing?.validationIssues ?? warnings,
             };
@@ -692,7 +709,7 @@ export async function submitSurvey(
             return failure(
               "duplicate-submission",
               "A different submission already uses this submission ID.",
-              { warnings },
+              { warnings, physicalBackupPending },
             );
           }
         }
@@ -703,6 +720,7 @@ export async function submitSurvey(
 
     return failure(code, firestoreFailureMessage(code), {
       warnings,
+      physicalBackupPending,
       cause: error,
     });
   }

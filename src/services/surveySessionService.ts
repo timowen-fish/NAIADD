@@ -2,62 +2,33 @@ import type {
   DataEntryStep,
   SurveySession,
 } from "../types/surveySession";
+import { collection, getDocsFromServer } from "firebase/firestore";
+import { auth, db } from "../firebase";
+import type { SurveySubmission } from "../types/submission";
 import {
-  collection,
-  deleteDoc,
-  doc,
-  getDocs,
-  setDoc,
-} from "firebase/firestore";
-import { db } from "../firebase";
+  commitBrowserSurveyState,
+  commitSubmissionAttempt,
+  flushHelperArchives,
+  readBrowserSurveyState,
+  readHelperSurveyState,
+  type LocalSurveyState,
+} from "./surveyDurability";
+import {
+  emptySurveyState, isOwnedSession, mergeSurveyStates,
+  nextSurveyTimestamp, normalizeDeletionMarkers,
+} from "./surveyStateMerge";
 
 const ACTIVE_SESSION_PREFIX = "naiadd.surveySession";
 const DRAFTS_PREFIX = "naiadd.surveyDrafts";
 
 export const WORKFLOW_STEP_EVENT = "naiadd-workflow-step";
 export const WORKFLOW_SESSION_EVENT = "naiadd-workflow-session";
+export const SURVEY_STORAGE_FAILED_EVENT = "naiadd-survey-storage-failed";
 
 type AnyRecord = Record<string, unknown>;
 
 const USER_DRAFTS_COLLECTION = "drafts";
 const USER_DELETED_DRAFTS_COLLECTION = "deletedDrafts";
-
-function userDraftRef(uid: string, sessionId: string) {
-  return doc(db, "users", uid, USER_DRAFTS_COLLECTION, sessionId);
-}
-
-function deletedDraftRef(uid: string, sessionId: string) {
-  return doc(db, "users", uid, USER_DELETED_DRAFTS_COLLECTION, sessionId);
-}
-
-function syncDraftToCloud(session: SurveySession): void {
-  void setDoc(userDraftRef(session.ownerUid, session.id), {
-    session,
-    updatedAt: session.updatedAt,
-  })
-    .then(() =>
-      deleteDoc(deletedDraftRef(session.ownerUid, session.id)).catch(
-        () => undefined,
-      ),
-    )
-    .catch((error) => {
-      console.warn("Unable to sync survey draft to Firestore.", error);
-    });
-}
-
-function syncDraftDeletionToCloud(uid: string, sessionId: string): void {
-  const deletedAt = new Date().toISOString();
-
-  void Promise.all([
-    deleteDoc(userDraftRef(uid, sessionId)),
-    setDoc(deletedDraftRef(uid, sessionId), {
-      id: sessionId,
-      deletedAt,
-    }),
-  ]).catch((error) => {
-    console.warn("Unable to sync survey draft deletion to Firestore.", error);
-  });
-}
 
 export type SurveyDraftStatus =
   | "not-started"
@@ -90,179 +61,129 @@ export type SurveyDraftRecord = {
 };
 
 
-type ExternalSurveyState = {
-  drafts: SurveySession[];
-  activeSession: SurveySession | null;
-};
+// Hydrate before the authenticated UI mounts. The localStorage keys are
+// migration inputs only and are intentionally left intact for rollback.
+const states = new Map<string, LocalSurveyState>();
+const writes = new Map<string, Promise<void>>();
+const failures = new Map<string, unknown>();
+const pendingCounts = new Map<string, number>();
+const initialization = new Map<string, Promise<void>>();
 
-
-const OFFLINE_HELPER_BASE_URL = "http://127.0.0.1:43128";
-const OFFLINE_HELPER_SURVEY_STATE_URL =
-  `${OFFLINE_HELPER_BASE_URL}/survey-state`;
-
-type HelperUserStatePackage<T> = {
-  format: "NAIADD_OFFLINE_USER_STATE_V1";
-  uid: string;
-  updatedAt: string;
-  data: T;
-};
-
-async function writeSurveyStateToHelper(
-  uid: string,
-  state: ExternalSurveyState,
-): Promise<boolean> {
-  try {
-    const payload: HelperUserStatePackage<ExternalSurveyState> = {
-      format: "NAIADD_OFFLINE_USER_STATE_V1",
-      uid,
-      updatedAt: new Date().toISOString(),
-      data: state,
-    };
-
-    const response = await fetch(OFFLINE_HELPER_SURVEY_STATE_URL, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-
-    return response.ok;
-  } catch {
-    return false;
-  }
+function stateFor(uid: string): LocalSurveyState {
+  const state = states.get(uid);
+  if (!state) throw new Error("Survey storage is not initialized. Reload NAIADD before editing.");
+  return state;
 }
 
-async function readSurveyStateFromHelper(
-  uid: string,
-): Promise<ExternalSurveyState | null> {
-  try {
-    const response = await fetch(OFFLINE_HELPER_SURVEY_STATE_URL, {
-      method: "GET",
-      cache: "no-store",
-    });
+function normalizeState(raw: Partial<LocalSurveyState> | null | undefined, uid: string): LocalSurveyState {
+  const drafts = Array.isArray(raw?.drafts)
+    ? raw.drafts.filter((item) => isSurveySession(item, uid)).map(normalizeSession) : [];
+  const activeSession = isSurveySession(raw?.activeSession, uid) ? normalizeSession(raw.activeSession) : null;
+  return mergeSurveyStates(uid, emptySurveyState(), {
+    drafts, activeSession,
+    deletedDrafts: normalizeDeletionMarkers(raw?.deletedDrafts),
+    activeUpdatedAt: typeof raw?.activeUpdatedAt === "string"
+      ? raw.activeUpdatedAt : activeSession?.updatedAt ?? "",
+  });
+}
 
-    if (!response.ok) return null;
-
-    const payload =
-      (await response.json()) as Partial<
-        HelperUserStatePackage<ExternalSurveyState>
-      >;
-
-    if (
-      payload.format !== "NAIADD_OFFLINE_USER_STATE_V1" ||
-      payload.uid !== uid ||
-      !payload.data
-    ) {
-      return null;
-    }
-
-    return payload.data;
-  } catch {
-    return null;
-  }
+function legacyState(uid: string): LocalSurveyState {
+  // Do not silently treat invalid legacy storage as a new empty survey.
+  const read = (key: string): unknown => {
+    const raw = localStorage.getItem(key);
+    return raw === null ? null : JSON.parse(raw);
+  };
+  const drafts = read(draftsKey(uid));
+  const activeSession = read(activeSessionKey(uid));
+  if (drafts !== null && !Array.isArray(drafts)) throw new Error("Legacy draft storage is invalid.");
+  if (activeSession !== null && !isSurveySession(activeSession, uid)) throw new Error("Legacy active survey storage is invalid.");
+  return normalizeState({
+    drafts: (drafts ?? []) as SurveySession[],
+    activeSession: activeSession as SurveySession | null,
+  }, uid);
 }
 
 function readActiveSession(uid: string): SurveySession | null {
-  try {
-    const raw = localStorage.getItem(activeSessionKey(uid));
-    if (!raw) return null;
-
-    const parsed = JSON.parse(raw) as unknown;
-    return isSurveySession(parsed, uid)
-      ? normalizeSession(parsed)
-      : null;
-  } catch {
-    return null;
-  }
+  return stateFor(uid).activeSession;
 }
 
-const surveyBackupQueues = new Map<string, Promise<void>>();
+function reportStorageFailure(uid: string, error: unknown): void {
+  failures.set(uid, error);
+  console.error("NAIADD survey storage failed.", error);
+  window.dispatchEvent(new Event(SURVEY_STORAGE_FAILED_EVENT));
+}
 
-function backupSurveyStateExternally(uid: string): Promise<void> {
-  const previous = surveyBackupQueues.get(uid) ?? Promise.resolve();
-
-  const next = previous
-    .catch(() => undefined)
-    .then(async () => {
-      /*
-       * Read the state only when this queued write actually runs.
-       * That guarantees a slower, older helper request can never finish
-       * after a newer survey state and overwrite it.
-       */
-      const state: ExternalSurveyState = {
-        drafts: readDrafts(uid),
-        activeSession: readActiveSession(uid),
-      };
-
-      const helperSaved = await writeSurveyStateToHelper(uid, state);
-
-      if (!helperSaved) {
-        console.warn("Unable to write NAIADD survey-state backup to Offline Helper.");
-      }
-    })
-    .finally(() => {
-      if (surveyBackupQueues.get(uid) === next) {
-        surveyBackupQueues.delete(uid);
-      }
-    });
-
-  surveyBackupQueues.set(uid, next);
+function queueStateBackup(uid: string): Promise<void> {
+  // A snapshot is captured at the save, not at completion of an older request.
+  let state: LocalSurveyState;
+  try { state = structuredClone(stateFor(uid)); }
+  catch (error) { reportStorageFailure(uid, error); return Promise.resolve(); }
+  const previous = writes.get(uid) ?? Promise.resolve();
+  pendingCounts.set(uid, (pendingCounts.get(uid) ?? 0) + 1);
+  const next = previous.then(async () => {
+    const committed = await commitBrowserSurveyState(uid, state);
+    states.set(uid, mergeSurveyStates(uid, stateFor(uid), committed));
+  })
+    .catch((error) => reportStorageFailure(uid, error))
+    .finally(() => { pendingCounts.set(uid, Math.max(0, (pendingCounts.get(uid) ?? 1) - 1)); });
+  writes.set(uid, next);
+  void next.then(() => flushHelperArchives(uid)).catch((error) => {
+    console.warn("Unable to flush physical survey backup.", error);
+  });
   return next;
 }
 
-export async function flushSurveyStateBackup(uid: string): Promise<void> {
-  await backupSurveyStateExternally(uid);
+export function initializeSurveyStorage(uid: string): Promise<void> {
+  const previous = initialization.get(uid);
+  if (previous) return previous;
+  const task: Promise<void> = (async () => {
+    await writes.get(uid);
+    const stored = await readBrowserSurveyState(uid);
+    const local = stored === undefined ? legacyState(uid) : normalizeState(stored, uid);
+    const external = await readHelperSurveyState(uid);
+    const merged = external ? mergeSurveyStates(uid, local, normalizeState(external, uid)) : local;
+    // Persist the migration/restore before opening the UI.
+    const committed = await commitBrowserSurveyState(uid, merged);
+    states.set(uid, committed);
+    failures.delete(uid);
+    // Browsers may still deny this, so the physical archive remains essential.
+    void navigator.storage?.persist?.().catch(() => false);
+    void flushHelperArchives(uid).catch((error) => console.warn("Physical survey backup pending.", error));
+  })().catch((error) => {
+    reportStorageFailure(uid, error);
+    throw Object.assign(new Error("Unable to initialize durable survey storage."), {
+      code: "naiadd/survey-storage", cause: error,
+    });
+  })
+    .finally(() => { if (initialization.get(uid) === task) initialization.delete(uid); });
+  initialization.set(uid, task);
+  return task;
 }
 
-async function restoreSurveyStateFromExternal(
-  uid: string,
-): Promise<ExternalSurveyState | null> {
-  try {
-    const helperState = await readSurveyStateFromHelper(uid);
+export function hasUnsavedSurveyStorage(uid: string): boolean {
+  return (pendingCounts.get(uid) ?? 0) > 0 || failures.has(uid);
+}
 
-    if (!helperState) return null;
-
-    const externalDrafts = Array.isArray(helperState.drafts)
-      ? helperState.drafts
-          .filter((item): item is SurveySession =>
-            isSurveySession(item, uid),
-          )
-          .map(normalizeSession)
-      : [];
-
-    const externalActive =
-      helperState.activeSession &&
-      isSurveySession(helperState.activeSession, uid)
-        ? normalizeSession(helperState.activeSession)
-        : null;
-
-    if (externalDrafts.length > 0) {
-      writeDrafts(uid, [
-        ...readDrafts(uid),
-        ...externalDrafts,
-      ]);
-    }
-
-    if (externalActive) {
-      const localActive = readActiveSession(uid);
-
-      if (
-        !localActive ||
-        externalActive.updatedAt.localeCompare(
-          localActive.updatedAt,
-        ) > 0
-      ) {
-        writeActiveSession(externalActive);
-      }
-    }
-
-    return {
-      drafts: externalDrafts,
-      activeSession: externalActive,
-    };
-  } catch (error) {
-    console.warn("Unable to restore external survey-state backup.", error);
-    return null;
+export async function flushLocalSurveyStorage(uid: string): Promise<void> {
+  await writes.get(uid);
+  if (failures.has(uid)) {
+    throw new Error("Survey storage failed. Keep this survey open and use Save Survey Locally to export a JSON copy.");
   }
+}
+
+export async function flushSurveyStateBackup(uid: string): Promise<boolean> {
+  await flushLocalSurveyStorage(uid);
+  return flushHelperArchives(uid);
+}
+
+export async function archiveSubmissionLocally(submission: SurveySubmission): Promise<boolean> {
+  // Commit the immutable attempt and pending helper backup before any online write.
+  await commitSubmissionAttempt(submission);
+  return flushHelperArchives(submission.metadata.ownerUid);
+}
+
+function backupSurveyStateExternally(uid: string): void {
+  void queueStateBackup(uid);
 }
 
 function activeSessionKey(uid: string): string {
@@ -382,30 +303,8 @@ function normalizeStep(value: unknown): DataEntryStep {
   return "location";
 }
 
-function isSurveySession(
-  value: unknown,
-  ownerUid?: string,
-): value is SurveySession {
-  if (!value || typeof value !== "object") {
-    return false;
-  }
-
-  const session = value as Partial<SurveySession>;
-
-  if (
-    typeof session.id !== "string" ||
-    !session.id.trim() ||
-    typeof session.ownerUid !== "string" ||
-    !session.ownerUid.trim()
-  ) {
-    return false;
-  }
-
-  if (ownerUid && session.ownerUid !== ownerUid) {
-    return false;
-  }
-
-  return true;
+function isSurveySession(value: unknown, ownerUid: string): value is SurveySession {
+  return isOwnedSession(value, ownerUid);
 }
 
 function normalizeSession(
@@ -424,69 +323,26 @@ function normalizeSession(
     specimens: Array.isArray(session.specimens)
       ? session.specimens
       : [],
-    createdAt: session.createdAt || now,
-    updatedAt: session.updatedAt || now,
+    createdAt: typeof session.createdAt === "string" && Number.isFinite(Date.parse(session.createdAt)) ? session.createdAt : now,
+    updatedAt: typeof session.updatedAt === "string" && Number.isFinite(Date.parse(session.updatedAt)) ? session.updatedAt : now,
     version: 1,
   };
 }
 
 function readDrafts(uid: string): SurveySession[] {
-  try {
-    const raw = localStorage.getItem(draftsKey(uid));
-
-    if (!raw) {
-      return [];
-    }
-
-    const parsed = JSON.parse(raw) as unknown;
-
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-
-    return parsed
-      .filter((item): item is SurveySession =>
-        isSurveySession(item, uid),
-      )
-      .map(normalizeSession)
-      .sort((left, right) =>
-        right.updatedAt.localeCompare(left.updatedAt),
-      );
-  } catch {
-    return [];
-  }
+  return [...stateFor(uid).drafts];
 }
 
-function writeDrafts(
-  uid: string,
-  sessions: SurveySession[],
-): SurveySession[] {
-  const unique = new Map<string, SurveySession>();
-
-  for (const session of sessions) {
-    if (!isSurveySession(session, uid)) {
-      continue;
-    }
-
-    const normalized = normalizeSession(session);
-    const existing = unique.get(normalized.id);
-
-    if (
-      !existing ||
-      normalized.updatedAt.localeCompare(existing.updatedAt) > 0
-    ) {
-      unique.set(normalized.id, normalized);
-    }
-  }
-
-  const sorted = Array.from(unique.values()).sort(
-    (left, right) =>
-      right.updatedAt.localeCompare(left.updatedAt),
-  );
-
-  localStorage.setItem(draftsKey(uid), JSON.stringify(sorted));
-
-  return sorted;
+function writeDrafts(uid: string, sessions: SurveySession[]): SurveySession[] {
+  const state = stateFor(uid);
+  const merged = mergeSurveyStates(uid, emptySurveyState(), {
+    drafts: sessions.filter((item) => isSurveySession(item, uid)).map(normalizeSession),
+    activeSession: null,
+    activeUpdatedAt: "",
+    deletedDrafts: state.deletedDrafts,
+  }).drafts;
+  states.set(uid, { ...state, drafts: merged });
+  return merged;
 }
 
 function upsertDraft(session: SurveySession): SurveySession[] {
@@ -505,10 +361,12 @@ function upsertDraft(session: SurveySession): SurveySession[] {
 }
 
 function writeActiveSession(session: SurveySession): void {
-  localStorage.setItem(
-    activeSessionKey(session.ownerUid),
-    JSON.stringify(session),
-  );
+  const state = stateFor(session.ownerUid);
+  states.set(session.ownerUid, {
+    ...state,
+    activeSession: session,
+    activeUpdatedAt: nextSurveyTimestamp(state.activeUpdatedAt),
+  });
 }
 
 function dispatchSessionEvent(
@@ -711,35 +569,9 @@ export function createSurveySession(
  * The legacy single active session is automatically migrated into the draft
  * collection the first time this function is called.
  */
-export function listSurveyDrafts(
-  uid: string,
-): SurveySession[] {
-  const drafts = readDrafts(uid);
-
-  try {
-    const rawActive = localStorage.getItem(activeSessionKey(uid));
-
-    if (!rawActive) {
-      return drafts;
-    }
-
-    const parsedActive = JSON.parse(rawActive) as unknown;
-
-    if (!isSurveySession(parsedActive, uid)) {
-      localStorage.removeItem(activeSessionKey(uid));
-      return drafts;
-    }
-
-    const active = normalizeSession(parsedActive);
-
-    if (!drafts.some((draft) => draft.id === active.id)) {
-      return writeDrafts(uid, [...drafts, active]);
-    }
-
-    return drafts;
-  } catch {
-    return drafts;
-  }
+export function listSurveyDrafts(uid: string): SurveySession[] {
+  const state = stateFor(uid);
+  return mergeSurveyStates(uid, emptySurveyState(), state).drafts;
 }
 
 /**
@@ -762,31 +594,8 @@ export function listSurveyDraftRecords(
  * Existing callers continue to use this function exactly as before. The
  * active survey is also retained in the multiple-draft collection.
  */
-export function loadSurveySession(
-  uid: string,
-): SurveySession {
-  try {
-    const raw = localStorage.getItem(activeSessionKey(uid));
-
-    if (!raw) {
-      return createSurveySession(uid);
-    }
-
-    const parsed = JSON.parse(raw) as unknown;
-
-    if (!isSurveySession(parsed, uid)) {
-      localStorage.removeItem(activeSessionKey(uid));
-      return createSurveySession(uid);
-    }
-
-    const session = normalizeSession(parsed);
-    writeActiveSession(session);
-    upsertDraft(session);
-
-    return session;
-  } catch {
-    return createSurveySession(uid);
-  }
+export function loadSurveySession(uid: string): SurveySession {
+  return readActiveSession(uid) ?? createSurveySession(uid);
 }
 
 /**
@@ -800,12 +609,14 @@ export function saveSurveySession(
     collectionId:
       session.collectionId ||
       createCollectionId(session.ownerUid),
-    updatedAt: new Date().toISOString(),
+    updatedAt: nextSurveyTimestamp([
+      stateFor(session.ownerUid).deletedDrafts[session.id],
+      getSurveyDraft(session.ownerUid, session.id)?.updatedAt,
+    ].filter(Boolean).sort().at(-1)),
   });
 
   writeActiveSession(next);
   upsertDraft(next);
-  syncDraftToCloud(next);
   backupSurveyStateExternally(next.ownerUid);
   dispatchSessionEvent(next);
 
@@ -822,7 +633,6 @@ export function createSurveyDraft(
   const session = createSurveySession(uid);
 
   upsertDraft(session);
-  syncDraftToCloud(session);
   backupSurveyStateExternally(session.ownerUid);
   dispatchSessionEvent(session);
 
@@ -846,12 +656,14 @@ export function activateSurveyDraft(
 
   const next = normalizeSession({
     ...session,
-    updatedAt: new Date().toISOString(),
+    updatedAt: nextSurveyTimestamp([
+      stateFor(session.ownerUid).deletedDrafts[session.id],
+      getSurveyDraft(session.ownerUid, session.id)?.updatedAt,
+    ].filter(Boolean).sort().at(-1)),
   });
 
   writeActiveSession(next);
   upsertDraft(next);
-  syncDraftToCloud(next);
   backupSurveyStateExternally(next.ownerUid);
   dispatchSessionEvent(next);
 
@@ -906,7 +718,6 @@ export function duplicateSurveyDraft(
   });
 
   upsertDraft(duplicate);
-  syncDraftToCloud(duplicate);
   backupSurveyStateExternally(duplicate.ownerUid);
   dispatchSessionEvent(duplicate);
 
@@ -919,95 +730,52 @@ export function duplicateSurveyDraft(
  * When the deleted draft is currently active, the active-session pointer is
  * cleared. The next Data Entry visit will begin with a new unsaved survey.
  */
-export function deleteSurveyDraft(
-  uid: string,
-  sessionId: string,
-): void {
-  const remaining = readDrafts(uid).filter(
-    (draft) => draft.id !== sessionId,
-  );
-
-  writeDrafts(uid, remaining);
-
-  try {
-    const rawActive = localStorage.getItem(activeSessionKey(uid));
-
-    if (rawActive) {
-      const active = JSON.parse(rawActive) as unknown;
-
-      if (
-        isSurveySession(active, uid) &&
-        active.id === sessionId
-      ) {
-        localStorage.removeItem(activeSessionKey(uid));
-      }
-    }
-  } catch {
-    localStorage.removeItem(activeSessionKey(uid));
-  }
-
-  syncDraftDeletionToCloud(uid, sessionId);
+export function deleteSurveyDraft(uid: string, sessionId: string): void {
+  const state = stateFor(uid);
+  const deletedAt = nextSurveyTimestamp([
+    state.deletedDrafts[sessionId],
+    state.drafts.find((draft) => draft.id === sessionId)?.updatedAt,
+    state.activeUpdatedAt,
+  ].filter(Boolean).sort().at(-1));
+  const clearActive = state.activeSession?.id === sessionId;
+  states.set(uid, {
+    ...state,
+    drafts: state.drafts.filter((draft) => draft.id !== sessionId),
+    deletedDrafts: { ...state.deletedDrafts, [sessionId]: deletedAt },
+    activeSession: clearActive ? null : state.activeSession,
+    activeUpdatedAt: clearActive ? deletedAt : state.activeUpdatedAt,
+  });
   backupSurveyStateExternally(uid);
   dispatchSessionEvent();
 }
 
 export async function syncSurveyDrafts(uid: string): Promise<SurveySession[]> {
+  // Legacy Firebase drafts are read-only migration inputs. Never upload an
+  // autosave or rewrite the entire collection on startup.
+  if (!navigator.onLine || auth.currentUser?.uid !== uid) return listSurveyDrafts(uid);
   try {
-    await restoreSurveyStateFromExternal(uid);
-
     const [cloudSnapshot, deletedSnapshot] = await Promise.all([
-      getDocs(collection(db, "users", uid, USER_DRAFTS_COLLECTION)),
-      getDocs(collection(db, "users", uid, USER_DELETED_DRAFTS_COLLECTION)),
+      getDocsFromServer(collection(db, "users", uid, USER_DRAFTS_COLLECTION)),
+      getDocsFromServer(collection(db, "users", uid, USER_DELETED_DRAFTS_COLLECTION)),
     ]);
-
-    const deleted = new Map<string, string>();
-    deletedSnapshot.docs.forEach((item) => {
-      const data = item.data() as { deletedAt?: unknown };
-      deleted.set(
-        item.id,
-        typeof data.deletedAt === "string" ? data.deletedAt : "",
-      );
-    });
-
-    const merged = new Map<string, SurveySession>();
-
-    readDrafts(uid).forEach((session) => {
-      const deletedAt = deleted.get(session.id);
-      if (!deletedAt || session.updatedAt.localeCompare(deletedAt) > 0) {
-        merged.set(session.id, session);
-      }
-    });
-
-    cloudSnapshot.docs.forEach((item) => {
-      const data = item.data() as { session?: unknown };
-      if (!isSurveySession(data.session, uid)) return;
-
-      const session = normalizeSession(data.session);
-      const deletedAt = deleted.get(session.id);
-      if (deletedAt && deletedAt.localeCompare(session.updatedAt) >= 0) return;
-
-      const existing = merged.get(session.id);
-      if (!existing || session.updatedAt.localeCompare(existing.updatedAt) > 0) {
-        merged.set(session.id, session);
-      }
-    });
-
-    const result = writeDrafts(uid, [...merged.values()]);
-
-    await Promise.all(
-      result.map((session) =>
-        setDoc(userDraftRef(uid, session.id), {
-          session,
-          updatedAt: session.updatedAt,
-        }),
-      ),
-    );
-
+    const deletedDrafts: Record<string, string> = Object.create(null);
+    for (const item of deletedSnapshot.docs) {
+      const deletedAt = item.data().deletedAt;
+      if (typeof deletedAt === "string") deletedDrafts[item.id] = deletedAt;
+    }
+    const cloud = normalizeState({
+      drafts: cloudSnapshot.docs.map((item) => item.data().session)
+        .filter((item): item is SurveySession => isSurveySession(item, uid)),
+      deletedDrafts,
+    }, uid);
+    const local = stateFor(uid);
+    const result = mergeSurveyStates(uid, local, cloud);
+    states.set(uid, result);
     backupSurveyStateExternally(uid);
     dispatchSessionEvent();
-    return result;
+    return result.drafts;
   } catch (error) {
-    console.warn("Unable to synchronize survey drafts.", error);
+    console.warn("Unable to read legacy cloud survey drafts.", error);
     return listSurveyDrafts(uid);
   }
 }
@@ -1050,7 +818,8 @@ export function getSurveyDraftRecord(
  * Saved draft records remain available on the Drafts page.
  */
 export function clearSurveySession(uid: string): void {
-  localStorage.removeItem(activeSessionKey(uid));
+  const state = stateFor(uid);
+  states.set(uid, { ...state, activeSession: null, activeUpdatedAt: nextSurveyTimestamp(state.activeUpdatedAt) });
   backupSurveyStateExternally(uid);
   dispatchSessionEvent();
 }

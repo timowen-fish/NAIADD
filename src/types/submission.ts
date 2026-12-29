@@ -229,6 +229,7 @@ export type SubmitSurveySuccess = {
   submission: SurveySubmission;
   submissionId: string;
   warnings: SubmissionValidationIssue[];
+  physicalBackupPending?: boolean;
 };
 
 export type SubmitSurveyFailureCode =
@@ -238,6 +239,7 @@ export type SubmitSurveyFailureCode =
   | "offline"
   | "permission-denied"
   | "duplicate-submission"
+  | "local-backup-failed"
   | "firestore-write-failed"
   | "unknown";
 
@@ -248,6 +250,7 @@ export type SubmitSurveyFailure = {
   errors: SubmissionValidationIssue[];
   warnings: SubmissionValidationIssue[];
   cause?: unknown;
+  physicalBackupPending?: boolean;
 };
 
 export type SubmitSurveyResult =

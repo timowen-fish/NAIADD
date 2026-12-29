@@ -1,5 +1,6 @@
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
@@ -325,6 +326,7 @@ fn navigator_origin_allowed_for_app_update(headers: &str) -> bool {
         Some("http://127.0.0.1:43128") => true,
         Some("http://localhost:43128") => true,
         Some("http://localhost:5173") => true,
+        Some("http://127.0.0.1:5173") => true,
         Some("http://localhost:1421") => true,
         Some(_) => false,
         None => {
@@ -345,6 +347,7 @@ fn credential_request_allowed(headers: &str) -> bool {
         Some("http://127.0.0.1:43128") => true,
         Some("http://localhost:43128") => true,
         Some("http://localhost:5173") => true,
+        Some("http://127.0.0.1:5173") => true,
         Some("http://localhost:1421") => true,
         Some(_) => false,
         None => {
@@ -1593,6 +1596,269 @@ fn serve_json_file(
     }
 }
 
+// Permanent, content-addressed JSON archives modeled on VADMA's helper.
+static SURVEY_ARCHIVE_LOCK: Mutex<()> = Mutex::new(());
+
+fn invalid_archive(reason: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, reason)
+}
+
+fn archive_id(value: &Value, field: &str) -> std::io::Result<String> {
+    let id = value.get(field).and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty()).ok_or_else(|| invalid_archive("Missing archive identifier"))?;
+    Ok(sha256_hex(id.as_bytes()))
+}
+
+fn atomic_json_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| invalid_archive("Missing archive directory"))?;
+    fs::create_dir_all(parent)?;
+    let temp = path.with_extension("tmp");
+    let mut file = OpenOptions::new().create(true).truncate(true).write(true).open(&temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    // Keep the old final file until a complete replacement is ready.
+    fs::rename(&temp, path)
+}
+
+fn archive_json(dir: PathBuf, value: &Value) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    let target = dir.join(format!("{}.json", sha256_hex(&bytes)));
+    if target.exists() { return Ok(()); }
+    atomic_json_write(&target, &bytes)
+}
+
+fn archive_survey_state(value: &Value) -> std::io::Result<()> {
+    if value["format"] != "NAIADD_OFFLINE_USER_STATE_V1" {
+        return Err(invalid_archive("Invalid survey-state format"));
+    }
+    let uid = archive_id(value, "uid")?;
+    let data = &value["data"];
+    let drafts = data["drafts"].as_array().ok_or_else(|| invalid_archive("Missing drafts"))?;
+    for session in drafts.iter().chain(data.get("activeSession").filter(|v| !v.is_null())) {
+        if session["ownerUid"] != value["uid"] { return Err(invalid_archive("Survey owner mismatch")); }
+        let id = archive_id(session, "id")?;
+        archive_json(workspace_path().join("Drafts").join(&uid).join(id), session)?;
+    }
+    Ok(())
+}
+
+fn user_survey_state_path(uid: &str) -> PathBuf {
+    workspace_path().join("SurveyState").join(format!("{}.json", sha256_hex(uid.as_bytes())))
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn saved_workstation_uid() -> Option<String> {
+    let value = read_json(&user_profile_path())?;
+    if value["format"] != "NAIADD_OFFLINE_USER_PROFILE_V1" { return None; }
+    let uid = value["uid"].as_str()?;
+    if value["profile"]["uid"].as_str() != Some(uid) { return None; }
+    Some(uid.to_owned())
+}
+
+fn stored_survey_state(uid: &str) -> Option<Value> {
+    read_json(&user_survey_state_path(uid))
+        .filter(|v| v["uid"].as_str() == Some(uid))
+        .or_else(|| read_json(&survey_state_path()).filter(|v| v["uid"].as_str() == Some(uid)))
+}
+
+fn active_timestamp(package: &Value) -> &str {
+    package["data"]["activeUpdatedAt"].as_str()
+        .or_else(|| package["updatedAt"].as_str()).unwrap_or("")
+}
+
+fn session_timestamp(session: &Value) -> &str {
+    session["updatedAt"].as_str().unwrap_or("")
+}
+
+// Merge states rather than replacing them. A delayed outbox from another
+// browser origin can archive older versions without erasing newer drafts.
+fn merge_survey_packages(old: &Value, incoming: &Value) -> Value {
+    let uid = incoming["uid"].as_str().unwrap_or("");
+    let mut deleted: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for package in [old, incoming] {
+        if let Some(markers) = package["data"]["deletedDrafts"].as_object() {
+            for (id, date) in markers {
+                if let Some(date) = date.as_str() {
+                    if deleted.get(id).map_or(true, |previous| date > previous.as_str()) {
+                        deleted.insert(id.clone(), date.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let mut drafts: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    for package in [old, incoming] {
+        if package["uid"].as_str() != Some(uid) { continue; }
+        let data = &package["data"];
+        let listed = data["drafts"].as_array().into_iter().flatten();
+        for session in listed.chain(data.get("activeSession").filter(|v| !v.is_null())) {
+            if session["ownerUid"].as_str() != Some(uid) { continue; }
+            let Some(id) = session["id"].as_str().filter(|id| !id.is_empty()) else { continue; };
+            let date = session_timestamp(session);
+            if deleted.get(id).is_some_and(|deleted_at| deleted_at.as_str() >= date) { continue; }
+            if drafts.get(id).map_or(true, |previous| date > session_timestamp(previous)) {
+                drafts.insert(id.to_owned(), session.clone());
+            }
+        }
+    }
+
+    let pointer = if active_timestamp(incoming) >= active_timestamp(old) { incoming } else { old };
+    let active = pointer["data"]["activeSession"]["id"].as_str()
+        .and_then(|id| drafts.get(id)).cloned().unwrap_or(Value::Null);
+    let active_updated_at = active_timestamp(pointer);
+    let mut sessions: Vec<Value> = drafts.into_values().collect();
+    sessions.sort_by(|a, b| session_timestamp(b).cmp(session_timestamp(a)));
+    serde_json::json!({
+        "format": "NAIADD_OFFLINE_USER_STATE_V1",
+        "uid": uid,
+        "updatedAt": incoming["updatedAt"],
+        "data": {
+            "drafts": sessions,
+            "activeSession": active,
+            "activeUpdatedAt": active_updated_at,
+            "deletedDrafts": deleted
+        }
+    })
+}
+
+#[cfg(test)]
+mod survey_archive_tests {
+    use super::*;
+
+    fn stamp(n: u8) -> String { format!("2027-01-01T00:00:{n:02}.000Z") }
+    fn draft(id: &str, n: u8) -> Value {
+        serde_json::json!({"id":id,"ownerUid":"test","updatedAt":stamp(n),"specimens":[{"Quantity":1}]})
+    }
+    fn package(drafts: Vec<Value>, active: Value, n: u8, deleted: Value) -> Value {
+        serde_json::json!({"format":"NAIADD_OFFLINE_USER_STATE_V1","uid":"test","updatedAt":stamp(n),
+            "data":{"drafts":drafts,"activeSession":active,"activeUpdatedAt":stamp(n),"deletedDrafts":deleted}})
+    }
+
+    #[test]
+    fn stale_state_does_not_replace_fresh_drafts() {
+        let newer = draft("a", 3);
+        let older = draft("a", 1);
+        let current = package(vec![newer.clone()], newer.clone(), 3, serde_json::json!({}));
+        let delayed = package(vec![older.clone(), draft("b", 2)], older, 1, serde_json::json!({}));
+        let merged = merge_survey_packages(&current, &delayed);
+        assert_eq!(merged["data"]["drafts"].as_array().unwrap().len(), 2);
+        assert_eq!(merged["data"]["activeSession"], newer);
+    }
+
+    #[test]
+    fn deletion_wins_over_stale_backup() {
+        let old = draft("a", 1);
+        let deleted = package(vec![], Value::Null, 2, serde_json::json!({"a":stamp(2)}));
+        let delayed = package(vec![old.clone()], old, 1, serde_json::json!({}));
+        let merged = merge_survey_packages(&deleted, &delayed);
+        assert!(merged["data"]["drafts"].as_array().unwrap().is_empty());
+        assert!(merged["data"]["activeSession"].is_null());
+    }
+
+    #[test]
+    fn archive_versions_are_immutable_and_identical_content_is_deduplicated() {
+        let dir = std::env::temp_dir().join(format!("naiadd-archive-test-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let first = draft("a", 1);
+        let second = draft("a", 2);
+        archive_json(dir.clone(), &first).unwrap();
+        archive_json(dir.clone(), &first).unwrap();
+        archive_json(dir.clone(), &second).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let current = dir.join("state.json");
+        atomic_json_write(&current, b"old").unwrap();
+        atomic_json_write(&current, b"new").unwrap();
+        assert_eq!(fs::read(&current).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+fn save_survey_state(stream: TcpStream, request: &[u8]) {
+    let result = (|| -> std::io::Result<()> {
+        let _guard = SURVEY_ARCHIVE_LOCK.lock().map_err(|_| std::io::Error::other("Archive lock failed"))?;
+        let value: Value = serde_json::from_slice(request_body(request))?;
+        let uid = value["uid"].as_str().ok_or_else(|| invalid_archive("Missing survey owner"))?;
+        if saved_workstation_uid().as_deref() != Some(uid) {
+            return Err(invalid_archive("Survey user does not match workstation profile"));
+        }
+        archive_survey_state(&value)?;
+        let merged = match stored_survey_state(uid) {
+            Some(old) => {
+                // Capture legacy drafts before their first state replacement.
+                archive_survey_state(&old)?;
+                merge_survey_packages(&old, &value)
+            },
+            None => merge_survey_packages(&Value::Null, &value),
+        };
+        let bytes = serde_json::to_vec_pretty(&merged)?;
+        // Legacy unqualified GET now reads this user's state. Leave the old
+        // single-user state file untouched so we cannot overwrite another
+        // account's pre-modernization data.
+        atomic_json_write(&user_survey_state_path(uid), &bytes)
+    })();
+    match result {
+        Ok(()) => write_json_response(stream, "HTTP/1.1 200 OK", r#"{"ok":true,"saved":true,"archived":true}"#),
+        Err(error) => {
+            eprintln!("Survey-state archive failed: {error}");
+            write_json_response(stream, "HTTP/1.1 500 Internal Server Error", r#"{"ok":false,"error":"Survey-state archive failed"}"#);
+        }
+    }
+}
+
+fn serve_user_survey_state(stream: TcpStream, url_path: &str) {
+    let uid = reqwest::Url::parse(&format!("http://127.0.0.1{url_path}")).ok()
+        .and_then(|url| url.query_pairs().find(|(key, _)| key == "uid").map(|(_, value)| value.into_owned()));
+    let Some(uid) = uid.filter(|uid| !uid.trim().is_empty() && uid.len() <= 1024) else {
+        write_json_response(stream, "HTTP/1.1 400 Bad Request", r#"{"ok":false,"error":"Missing survey user"}"#);
+        return;
+    };
+    if saved_workstation_uid().as_deref() != Some(uid.as_str()) {
+        write_json_response(stream, "HTTP/1.1 403 Forbidden", r#"{"ok":false,"error":"Survey user does not match workstation profile"}"#);
+        return;
+    }
+    let _guard = match SURVEY_ARCHIVE_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(_) => { write_json_response(stream, "HTTP/1.1 500 Internal Server Error", r#"{"ok":false,"error":"Archive lock failed"}"#); return; }
+    };
+    match stored_survey_state(&uid) {
+        Some(state) => write_json_response(stream, "HTTP/1.1 200 OK", &state.to_string()),
+        None => write_json_response(stream, "HTTP/1.1 404 Not Found", r#"{"ok":false,"error":"No offline state for this user"}"#),
+    }
+}
+
+fn save_submission_archive(stream: TcpStream, request: &[u8]) {
+    let result = (|| -> std::io::Result<()> {
+        let _guard = SURVEY_ARCHIVE_LOCK.lock().map_err(|_| std::io::Error::other("Archive lock failed"))?;
+        let value: Value = serde_json::from_slice(request_body(request))?;
+        let metadata = &value["metadata"];
+        let owner = metadata["ownerUid"].as_str().ok_or_else(|| invalid_archive("Missing submission owner"))?;
+        if saved_workstation_uid().as_deref() != Some(owner) {
+            return Err(invalid_archive("Submission user does not match workstation profile"));
+        }
+        let uid = archive_id(metadata, "ownerUid")?;
+        let id = archive_id(metadata, "submissionId")?;
+        if metadata["ownerUid"] != metadata["submittedByUid"] {
+            return Err(invalid_archive("Submission owner mismatch"));
+        }
+        if !value["payload"].is_object() || value["schemaVersion"] != 1 {
+            return Err(invalid_archive("Invalid submission archive"));
+        }
+        archive_json(workspace_path().join("Submissions").join(uid).join(id), &value)
+    })();
+    match result {
+        Ok(()) => write_json_response(stream, "HTTP/1.1 200 OK", r#"{"ok":true,"archived":true}"#),
+        Err(error) => {
+            eprintln!("Submission archive failed: {error}");
+            write_json_response(stream, "HTTP/1.1 500 Internal Server Error", r#"{"ok":false,"error":"Submission archive failed"}"#);
+        }
+    }
+}
+
 fn save_json_file(
     stream: TcpStream,
     request: &[u8],
@@ -1766,6 +2032,24 @@ fn handle_client(mut stream: TcpStream) {
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let url_path = parts.next().unwrap_or_default();
+
+    if (url_path == "/survey-state" || url_path.starts_with("/survey-state?") || url_path == "/submission-archive" || url_path == "/survey-archive-capabilities" || url_path == "/user-profile")
+        && !credential_request_allowed(&headers) {
+        write_json_response(stream, "HTTP/1.1 403 Forbidden", r#"{"ok":false,"error":"Origin not allowed"}"#);
+        return;
+    }
+    if method == "GET" && url_path == "/survey-archive-capabilities" {
+        write_json_response(stream, "HTTP/1.1 200 OK", r#"{"ok":true,"archiveVersion":1}"#);
+        return;
+    }
+    if method == "PUT" && url_path == "/submission-archive" {
+        save_submission_archive(stream, &request);
+        return;
+    }
+    if method == "GET" && url_path.starts_with("/survey-state?") {
+        serve_user_survey_state(stream, url_path);
+        return;
+    }
 
     if method == "OPTIONS" {
         if url_path == WORKSTATION_CREDENTIAL_PATH
@@ -2093,21 +2377,16 @@ fn handle_client(mut stream: TcpStream) {
     }
 
     if method == "GET" && url_path == "/survey-state" {
-        serve_json_file(
-            stream,
-            survey_state_path(),
-            "No offline survey state has been saved yet.",
-        );
+        let state = saved_workstation_uid().and_then(|uid| stored_survey_state(&uid));
+        match state {
+            Some(state) => write_json_response(stream, "HTTP/1.1 200 OK", &state.to_string()),
+            None => write_json_response(stream, "HTTP/1.1 404 Not Found", r#"{"ok":false,"error":"No offline survey state for this user"}"#),
+        }
         return;
     }
 
     if method == "PUT" && url_path == "/survey-state" {
-        save_json_file(
-            stream,
-            &request,
-            survey_state_path(),
-            SURVEY_STATE_FILENAME,
-        );
+        save_survey_state(stream, &request);
         return;
     }
 
