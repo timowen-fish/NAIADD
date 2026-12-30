@@ -8,6 +8,7 @@ import DataEntryWorkflow from "../pages/data-entry/DataEntryWorkflow";
 import DraftsPage from "../pages/DraftsPage";
 import PreferencesPage from "../pages/PreferencesPage";
 import SubmissionHistoryPage from "../pages/SubmissionHistoryPage";
+import ReturnedForEditsPage from "../pages/ReturnedForEditsPage";
 import SiteConditionsPage from "../pages/SiteConditionsPage";
 import DistributionsPage from "../pages/DistributionsPage";
 import QueryDataPage from "../pages/QueryDataPage";
@@ -18,6 +19,7 @@ export type AppRouteId =
   | "data-entry"
   | "drafts"
   | "submissions"
+  | "returned-edits"
   | "site-conditions"
   | "distributions"
   | "reports"
@@ -80,6 +82,15 @@ export const APP_ROUTES: readonly AppRoute[] = [
     description: "Review submitted surveys and DBA queue status",
     permission: "viewDashboard",
     render: (profile) => <SubmissionHistoryPage profile={profile} />,
+    showInNavigation: true,
+  },
+  {
+    id: "returned-edits",
+    label: "Returned for Edits",
+    icon: "↩",
+    description: "Review DBA requested corrections and resubmit your surveys",
+    permission: "editOwnDrafts",
+    render: (profile) => <ReturnedForEditsPage profile={profile} />,
     showInNavigation: true,
   },
   {

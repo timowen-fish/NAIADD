@@ -23,6 +23,14 @@ export type SpecimenFormType =
  */
 export type SpecimenRecord = Record<string, unknown>;
 
+export type ReturnedSubmissionLink = {
+  submissionId: string;
+  revision: number;
+  returnedAt: string;
+  reason: string;
+  returnedBy: string;
+};
+
 export interface SurveySession {
   id: string;
   collectionId: string;
@@ -35,4 +43,5 @@ export interface SurveySession {
   createdAt: string;
   updatedAt: string;
   version: 1;
+  returnedSubmission?: ReturnedSubmissionLink;
 }

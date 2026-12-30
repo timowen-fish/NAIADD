@@ -6,6 +6,7 @@ import {
   type DocumentData,
 } from "firebase/firestore";
 import { db } from "../firebase";
+import { markReturned, submissionRevision } from "./returnedSubmissionModel";
 import type {
   SubmissionHistoryActorType,
   SubmissionHistoryEvent,
@@ -26,6 +27,7 @@ export type SubmissionQueueRecord = {
 
 type StatusUpdateOptions = {
   reason?: string;
+  expectedRevision?: number;
 };
 
 function isSubmissionStatus(value: unknown): value is SubmissionStatus {
@@ -35,7 +37,8 @@ function isSubmissionStatus(value: unknown): value is SubmissionStatus {
     value === "Approved" ||
     value === "Archived" ||
     value === "Merged" ||
-    value === "Rejected"
+    value === "Rejected" ||
+    value === "Returned"
   );
 }
 
@@ -102,6 +105,10 @@ function processingDefaults(
       current?.rejectionReason ??
       submission.metadata.rejectionReason ??
       null,
+    returnedAt: current?.returnedAt ?? submission.metadata.returnedAt ?? null,
+    returnReason: current?.returnReason ?? submission.metadata.returnReason ?? null,
+    returnedByUid: current?.returnedByUid ?? submission.metadata.returnedByUid ?? null,
+    returnedByDisplayName: current?.returnedByDisplayName ?? submission.metadata.returnedByDisplayName ?? null,
     driveFileId:
       current?.driveFileId ?? submission.metadata.driveFileId ?? null,
     driveFileName: current?.driveFileName ?? null,
@@ -172,6 +179,8 @@ async function updateSubmissionStatus(
     }
 
     const submission = snapshot.data() as SurveySubmission;
+    if (options.expectedRevision !== undefined && submissionRevision(submission) !== options.expectedRevision)
+      throw new Error("This submission has a newer revision. Refresh and review it again.");
     const currentStatus = submissionBusinessStatus(submission);
     const processing = processingDefaults(submission);
     const now = new Date().toISOString();
@@ -306,6 +315,7 @@ export async function listSubmissionQueue(
 export async function approveSubmission(
   documentId: string,
   profile: UserProfile,
+  expectedRevision?: number,
 ): Promise<void> {
   await updateSubmissionStatus(
     documentId,
@@ -313,6 +323,7 @@ export async function approveSubmission(
     profile,
     "Approved",
     "Submission approved for publication.",
+    { expectedRevision },
   );
 }
 
@@ -320,6 +331,7 @@ export async function rejectSubmission(
   documentId: string,
   reason: string,
   profile: UserProfile,
+  expectedRevision?: number,
 ): Promise<void> {
   const cleanedReason = reason.trim();
 
@@ -333,13 +345,14 @@ export async function rejectSubmission(
     profile,
     "Rejected",
     `Submission rejected: ${cleanedReason}`,
-    { reason: cleanedReason },
+    { reason: cleanedReason, expectedRevision },
   );
 }
 
 export async function archiveSubmission(
   documentId: string,
   profile: UserProfile,
+  expectedRevision?: number,
 ): Promise<void> {
   await updateSubmissionStatus(
     documentId,
@@ -347,12 +360,14 @@ export async function archiveSubmission(
     profile,
     "Archived",
     "Submission archived.",
+    { expectedRevision },
   );
 }
 
 export async function retrySubmission(
   documentId: string,
   profile: UserProfile,
+  expectedRevision?: number,
 ): Promise<void> {
   const submissionRef = doc(
     db,
@@ -368,9 +383,10 @@ export async function retrySubmission(
     }
 
     const submission = snapshot.data() as SurveySubmission;
+    if (expectedRevision !== undefined && submissionRevision(submission) !== expectedRevision) throw new Error("Review the newer revision first.");
     const processing = processingDefaults(submission);
 
-    if (processing.processingState !== "Failed") {
+    if (processing.businessStatus === "Returned" || processing.processingState !== "Failed") {
       throw new Error(
         "Only submissions in a Failed processing state can be retried.",
       );
@@ -402,5 +418,25 @@ export async function retrySubmission(
       processing: nextProcessing,
       history,
     });
+  });
+}
+
+
+export async function returnSubmissionForEdits(
+  documentId: string, reason: string, profile: UserProfile, expectedRevision: number,
+): Promise<void> {
+  if (!profile.active || profile.role !== "admin") throw new Error("Only an active administrator can return a submission.");
+  const ref = doc(db, SUBMISSIONS_COLLECTION, documentId);
+  await runTransaction(db, async transaction => {
+    const snapshot = await transaction.get(ref);
+    if (!snapshot.exists()) throw new Error("The submission no longer exists.");
+    const current = snapshot.data() as SurveySubmission;
+    // Metadata IDs historically match the Firestore document ID. Refuse an
+    // ambiguous legacy record rather than creating another submission.
+    if (current.metadata.submissionId !== documentId) throw new Error("Submission identity needs DBA attention.");
+    const next = markReturned({ ...current, processing: processingDefaults(current) }, reason,
+      { uid: profile.uid, displayName: profile.displayName || profile.email || profile.uid, role: profile.role },
+      expectedRevision);
+    transaction.update(ref, { metadata: next.metadata, processing: next.processing, history: next.history });
   });
 }

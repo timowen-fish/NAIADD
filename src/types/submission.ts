@@ -19,7 +19,8 @@ export type SubmissionStatus =
   | "Approved"
   | "Archived"
   | "Merged"
-  | "Rejected";
+  | "Rejected"
+  | "Returned";
 
 /**
  * Technical processing state for the submission pipeline.
@@ -99,6 +100,12 @@ export type SubmissionMetadata = {
   rejectedAt?: string | null;
   rejectionReason?: string | null;
   driveFileId?: string | null;
+  revision?: number;
+  returnedAt?: string | null;
+  returnReason?: string | null;
+  returnedByUid?: string | null;
+  returnedByDisplayName?: string | null;
+  lastResubmittedAt?: string | null;
 };
 
 export type SubmissionPayload = {
@@ -120,6 +127,10 @@ export type SubmissionProcessing = {
   rejectedAt: string | null;
 
   rejectionReason: string | null;
+  returnedAt?: string | null;
+  returnReason?: string | null;
+  returnedByUid?: string | null;
+  returnedByDisplayName?: string | null;
 
   driveFileId: string | null;
   driveFileName: string | null;
@@ -150,7 +161,9 @@ export type SubmissionHistoryEventType =
   | "Merged"
   | "Rejected"
   | "Cancelled"
-  | "Retried";
+  | "Retried"
+  | "Returned"
+  | "Resubmitted";
 
 export type SubmissionHistoryActorType =
   | "user"
@@ -182,7 +195,7 @@ export type SurveySubmission = {
   metadata: SubmissionMetadata;
 
   /**
-   * Immutable biological payload.
+   * Biological payload is immutable within each submitted revision.
    */
   payload: SubmissionPayload;
 

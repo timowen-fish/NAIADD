@@ -73,6 +73,28 @@ export async function readHistory(uid: string): Promise<{ records: SurveySubmiss
   return result(db.transaction("history").objectStore("history").get(uid));
 }
 
+// Update just the verified revision without disturbing unrelated cached history.
+export async function cacheVerifiedRevision(uid: string, submission: SurveySubmission): Promise<void> {
+  if (submission.metadata.ownerUid !== uid) throw new Error("Submission receipt owner mismatch.");
+  const db = await open();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction("history", "readwrite");
+    const store = tx.objectStore("history");
+    const read = store.get(uid);
+    read.onsuccess = () => {
+      const cache = read.result as { records: SurveySubmission[]; checkedAt: string } | undefined;
+      const records = new Map((cache?.records ?? []).map(item => [item.metadata.submissionId, item]));
+      const previous = records.get(submission.metadata.submissionId);
+      if (!previous || (previous.metadata.revision ?? 1) <= (submission.metadata.revision ?? 1)) {
+        records.set(submission.metadata.submissionId, submission);
+        store.put({ records: [...records.values()], checkedAt: cache?.checkedAt ?? "" }, uid);
+      }
+    };
+    tx.oncomplete = () => resolve();
+    tx.onabort = tx.onerror = () => reject(tx.error ?? new Error("Could not cache revision receipt."));
+  });
+}
+
 // The helper is the bridge between localhost and the hosted app. Never
 // claim the bridge works unless the new endpoint explicitly acknowledges it.
 export async function restoreHelperDeliveries(uid: string): Promise<boolean> {

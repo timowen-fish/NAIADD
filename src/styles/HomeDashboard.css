@@ -226,12 +226,6 @@
   }
 }
 
-.home-metrics-grid {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 14px;
-}
-
 .home-card,
 .home-draft-strip {
   border-radius: 21px;
@@ -362,18 +356,6 @@
   line-height: 1.5;
 }
 
-@media (max-width: 1250px) {
-  .home-metrics-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 900px) {
-  .home-metrics-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
 @media (max-width: 720px) {
   .home-dashboard-page {
     padding: 12px;
@@ -437,9 +419,6 @@
     font-size: 2rem;
   }
 
-  .home-metrics-grid {
-    grid-template-columns: 1fr;
-  }
 }
 
 
@@ -1283,447 +1262,228 @@
 }
 
 
-/* NAIADD scientific-name display retained from the existing dashboard. */
-/* Most common species metric and scientific-name presentation */
-.home-metric-value-species {
-  overflow: visible;
-  font-size: clamp(1rem, 1.35vw, 1.3rem);
-  font-style: italic;
-  line-height: 1.18;
-  text-overflow: clip;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.home-metric-value-species {
-    font-size: clamp(1.05rem, 1.7vw, 1.35rem);
-  }
-
-.home-metric-value-species {
-    font-size: 1.15rem;
-  }
-
+/* Scientific names in the Top Species list. */
 .home-scientific-name {
   font-style: italic;
 }
 
+/* Independent survey and release metric groups. */
+.home-database-metrics {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+  container: home-metrics / inline-size;
+}
 
-/* =========================================================
-   Dual-dataset dashboard metrics
-   ========================================================= */
+.home-metric-group {
+  min-width: 0;
+}
 
-.home-metrics-grid {
+.home-metric-group-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 9px;
+  color: var(--vadma-text, #f8fafc);
+  font-size: 1rem;
+  font-weight: 850;
+  line-height: 1.3;
+}
+
+.home-metric-group-title::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--vadma-border, rgba(255, 255, 255, 0.13));
+}
+
+.home-metric-grid {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 14px;
 }
 
-.home-dual-metric-card {
-  min-width: 0;
-  height: 232px;
-  display: grid;
-  grid-template-rows: 1fr 1fr;
-  overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.13);
-  border-radius: 22px;
-  background: #1d2026;
-  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.24);
-  transition:
-    transform 150ms ease,
-    border-color 150ms ease,
-    box-shadow 150ms ease;
-}
-
-.home-dual-metric-card:hover {
-  transform: translateY(-2px);
-  border-color: color-mix(
-    in srgb,
-    var(--vadma-accent, #ff9f43) 28%,
-    rgba(255, 255, 255, 0.14)
-  );
-  box-shadow: 0 22px 46px rgba(0, 0, 0, 0.28);
-}
-
-.home-dual-metric-half {
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-start;
-  padding: 16px 18px 15px;
-}
-
-.home-dual-metric-survey {
-  background:
-    radial-gradient(
-      circle at 100% 0%,
-      rgba(255, 190, 118, 0.11),
-      transparent 52%
-    ),
-    linear-gradient(
-      135deg,
-      rgba(66, 57, 50, 0.98),
-      rgba(31, 32, 36, 0.99) 72%
-    );
-}
-
-.home-dual-metric-release {
-  border-top: 1px solid rgba(255, 255, 255, 0.10);
-  background:
-    radial-gradient(
-      circle at 100% 100%,
-      rgba(209, 0, 167, 0.16),
-      transparent 55%
-    ),
-    linear-gradient(
-      135deg,
-      rgba(33, 27, 38, 0.99),
-      rgba(43, 19, 43, 0.99)
-    );
-}
-
-.home-dual-metric-heading {
-  min-width: 0;
-  min-height: 31px;
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.home-dual-metric-heading > span {
-  min-width: 0;
-  color: #f8fafc;
-  font-size: 0.78rem;
-  font-weight: 850;
-  line-height: 1.18;
-  letter-spacing: -0.01em;
-}
-
-.home-dual-metric-release .home-dual-metric-heading > span {
-  color: #efb9e4;
-}
-
-.home-dual-metric-icon {
-  width: 27px;
-  height: 27px;
-  flex: 0 0 27px;
-  display: grid;
-  place-items: center;
-  margin-top: -1px;
-  color: color-mix(
-    in srgb,
-    var(--vadma-accent-soft, #ffd29a) 72%,
-    white
-  );
-  opacity: 0.52;
-}
-
-.home-dual-metric-icon svg {
-  width: 25px;
-  height: 25px;
-}
-
-.home-dual-metric-value {
-  min-width: 0;
-  display: block;
-  margin-top: 7px;
-  color: #ffffff;
-  font-size: clamp(1.68rem, 2.15vw, 2.08rem);
-  font-weight: 950;
-  line-height: 1;
-  letter-spacing: -0.035em;
-  white-space: nowrap;
-}
-
-.home-dual-metric-release-value {
-  font-size: clamp(1.45rem, 1.8vw, 1.72rem);
-}
-
-/* Scientific names need to wrap, unlike numeric metrics. */
-.home-dual-metric-value.home-metric-species,
-.home-dual-metric-value.species,
-.home-dual-metric-value.home-metric-species-value,
-.home-dual-metric-value.home-metric-most-common,
-.home-dual-metric-value.home-metric-release-species {
-  max-width: 100%;
-  font-size: clamp(1rem, 1.3vw, 1.27rem);
-  font-weight: 850;
-  font-style: italic;
-  line-height: 1.08;
-  letter-spacing: -0.02em;
-  white-space: normal;
-  overflow-wrap: break-word;
-}
-
-.home-dual-metric-value.loading {
-  opacity: 0.48;
-  animation: homeDualMetricPulse 1.2s ease-in-out infinite;
-}
-
-@keyframes homeDualMetricPulse {
-  0%,
-  100% {
-    opacity: 0.36;
-  }
-
-  50% {
-    opacity: 0.78;
-  }
-}
-
-@media (max-width: 1250px) {
-  .home-metrics-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
-  .home-dual-metric-card {
-    height: 224px;
-  }
-}
-
-@media (max-width: 900px) {
-  .home-metrics-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 500px) {
-  .home-metrics-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .home-dual-metric-card {
-    height: 214px;
-  }
-
-  .home-dual-metric-half {
-    padding: 15px 17px 14px;
-  }
-}
-
-
-/* Most Common / Highest Propagated Species:
-   scientific names need a compact wrapping treatment, unlike numeric metrics. */
-.home-dual-metric-value.home-metric-value-species {
-  width: 100%;
-  max-width: 100%;
-  margin-top: 6px;
-  padding-right: 2px;
-  overflow: visible;
-  color: #ffffff;
-  font-size: clamp(1.02rem, 1.28vw, 1.26rem);
-  font-weight: 850;
-  font-style: italic;
-  line-height: 1.08;
-  letter-spacing: -0.018em;
-  white-space: normal;
-  overflow-wrap: normal;
-  word-break: normal;
-  hyphens: none;
-}
-
-.home-dual-metric-release .home-dual-metric-value.home-metric-value-species {
-  color: #ffffff;
-  font-size: clamp(0.98rem, 1.2vw, 1.18rem);
-}
-
-
-/* =========================================================
-   Mussel shell metric treatment
-   Place naiadd-shell-exterior.jpg and naiadd-shell-interior.jpg
-   in public/images/dashboard/
-   ========================================================= */
-
-.home-dual-metric-card {
-  height: 238px;
-  background: #171a20;
-}
-
-.home-dual-metric-half {
+.home-metric-card {
   position: relative;
   isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 120px;
+  padding: 15px 17px 16px;
   overflow: hidden;
-  padding: 16px 18px 15px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 18px;
+  background: #262326;
+  box-shadow: 0 12px 24px rgba(0, 0, 0, 0.13);
+  container-type: inline-size;
 }
 
-/* Shell photographs live below a readability overlay. */
-.home-dual-metric-half::before,
-.home-dual-metric-half::after {
+/* Existing shell photography, with readability overlays. */
+.home-metric-card::before,
+.home-metric-card::after {
   content: "";
   position: absolute;
   inset: 0;
-  z-index: -2;
   pointer-events: none;
 }
 
-.home-dual-metric-half::after {
-  z-index: -1;
-}
-
-.home-dual-metric-survey::before {
-  background:
-    var(--metric-top-image, none)
-    center 48% / cover no-repeat;
+.home-metric-card::before {
+  z-index: -2;
+  background: var(--metric-image, none) center 48% / cover no-repeat;
   filter: saturate(0.90) contrast(1.04);
   transform: scale(1.025);
 }
 
-.home-dual-metric-survey::after {
+.home-metric-card::after {
+  z-index: -1;
   background:
-    linear-gradient(
-      90deg,
-      rgba(17, 18, 20, 0.44),
-      rgba(24, 22, 20, 0.39) 62%,
-      rgba(22, 19, 17, 0.36)
-    ),
-    linear-gradient(
-      180deg,
-      rgba(15, 17, 20, 0.09),
-      rgba(15, 17, 20, 0.27)
-    );
+    linear-gradient(90deg, rgba(17, 18, 20, 0.53), rgba(24, 22, 20, 0.38)),
+    linear-gradient(180deg, rgba(15, 17, 20, 0.09), rgba(15, 17, 20, 0.29));
 }
 
-.home-dual-metric-release {
-  border-top: 1px solid rgba(255, 255, 255, 0.18);
+.home-metric-group-release .home-metric-card {
+  background: #302231;
 }
 
-.home-dual-metric-release::before {
+.home-metric-group-release .home-metric-card::after {
   background:
-    var(--metric-bottom-image, none)
-    center 48% / cover no-repeat;
-  filter: saturate(0.90) contrast(1.02);
-  transform: scale(1.03);
+    linear-gradient(90deg, rgba(34, 20, 36, 0.54), rgba(45, 19, 43, 0.39)),
+    linear-gradient(180deg, rgba(25, 19, 29, 0.13), rgba(26, 17, 30, 0.29));
 }
 
-.home-dual-metric-release::after {
-  background:
-    linear-gradient(
-      90deg,
-      rgba(34, 20, 36, 0.42),
-      rgba(50, 22, 48, 0.37) 58%,
-      rgba(45, 19, 43, 0.36)
-    ),
-    linear-gradient(
-      180deg,
-      rgba(25, 19, 29, 0.13),
-      rgba(26, 17, 30, 0.29)
-    );
+.home-metric-card-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  min-height: 29px;
 }
 
-/* Identical typography for Survey and Release halves. */
-.home-dual-metric-heading {
-  min-height: 32px;
-}
-
-.home-dual-metric-heading > span,
-.home-dual-metric-release .home-dual-metric-heading > span {
-  color: #ffffff;
+.home-metric-card-heading > span {
+  min-width: 0;
+  color: #fff;
   font-size: 0.78rem;
   font-weight: 850;
-  line-height: 1.18;
-  letter-spacing: -0.01em;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.72);
 }
 
-.home-dual-metric-release .home-dual-metric-heading > span {
+.home-metric-group-release .home-metric-card-heading > span {
   color: #f7d8f0;
 }
 
-.home-dual-metric-value,
-.home-dual-metric-release-value {
-  margin-top: 7px;
-  color: #ffffff;
-  font-size: clamp(1.68rem, 2.15vw, 2.08rem);
-  font-weight: 950;
-  line-height: 1;
-  letter-spacing: -0.035em;
-  text-shadow: 0 2px 7px rgba(0, 0, 0, 0.72);
-}
-
-/* Scientific names use the SAME value size; they simply wrap. */
-.home-dual-metric-value.home-metric-value-species,
-.home-dual-metric-release .home-dual-metric-value.home-metric-value-species {
-  width: 100%;
-  max-width: 100%;
-  margin-top: 7px;
-  padding: 0;
-  color: #ffffff;
-  font-size: clamp(1.68rem, 2.15vw, 2.08rem);
-  font-weight: 850;
-  font-style: italic;
-  line-height: 0.98;
-  letter-spacing: -0.035em;
-  white-space: normal;
-  overflow-wrap: normal;
-  word-break: normal;
-  hyphens: none;
-}
-
-/* Give long binomials enough vertical room without changing their scale. */
-.home-dual-metric-card:last-child .home-dual-metric-heading {
-  min-height: 38px;
-}
-
-.home-dual-metric-card:last-child .home-dual-metric-value {
-  margin-top: 3px;
-}
-
-.home-dual-metric-icon {
+.home-metric-card-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 25px;
   color: #f2c68f;
   opacity: 0.68;
   filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.65));
 }
 
-@media (max-width: 1250px) {
-  .home-dual-metric-card {
-    height: 232px;
-  }
+.home-metric-card-icon svg {
+  width: 23px;
+  height: 23px;
 }
 
-@media (max-width: 500px) {
-  .home-dual-metric-card {
-    height: 224px;
-  }
+.home-metric-card-value {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 10px;
+  color: #fff;
+  font-size: 1.6rem;
+  font-size: clamp(1.35rem, 12cqi, 2.08rem);
+  font-weight: 950;
+  line-height: 1.12;
+  letter-spacing: -0.035em;
+  overflow-wrap: anywhere;
+  text-shadow: 0 2px 7px rgba(0, 0, 0, 0.72);
 }
 
-
-/* =========================================================
-   Independent metric-card image slots
-
-   Put images in:
-   public/images/dashboard/metric-cards/
-
-   Card1Top.jpg    Card1Bottom.jpg
-   Card2Top.jpg    Card2Bottom.jpg
-   Card3Top.jpg    Card3Bottom.jpg
-   Card4Top.jpg    Card4Bottom.jpg
-   Card5Top.jpg    Card5Bottom.jpg
-
-   Replace any individual JPG whenever you want to remix the cards.
-   ========================================================= */
-
-.home-metrics-grid > .home-dual-metric-card:nth-child(1) {
-  --metric-top-image: url("/images/dashboard/Card1Top.jpg");
-  --metric-bottom-image: url("/images/dashboard/Card1Bottom.jpg");
+/* Scientific names are smaller than counts. Let them wrap naturally,
+   including unusually long names; cards have no fixed height. */
+.home-metric-card-value.home-metric-value-species {
+  font-size: 1.15rem;
+  font-size: clamp(1rem, 8.5cqi, 1.35rem);
+  font-weight: 850;
+  font-style: italic;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
-.home-metrics-grid > .home-dual-metric-card:nth-child(2) {
-  --metric-top-image: url("/images/dashboard/Card2Top.jpg");
-  --metric-bottom-image: url("/images/dashboard/Card2Bottom.jpg");
+.home-metric-card-value.loading {
+  opacity: 0.48;
+  animation: homeMetricPulse 1.2s ease-in-out infinite;
 }
 
-.home-metrics-grid > .home-dual-metric-card:nth-child(3) {
-  --metric-top-image: url("/images/dashboard/Card3Top.jpg");
-  --metric-bottom-image: url("/images/dashboard/Card3Bottom.jpg");
+@keyframes homeMetricPulse {
+  0%, 100% { opacity: 0.36; }
+  50% { opacity: 0.78; }
 }
 
-.home-metrics-grid > .home-dual-metric-card:nth-child(4) {
-  --metric-top-image: url("/images/dashboard/Card4Top.jpg");
-  --metric-bottom-image: url("/images/dashboard/Card4Bottom.jpg");
+@media (prefers-reduced-motion: reduce) {
+  .home-metric-card-value.loading { animation: none; }
 }
 
-.home-metrics-grid > .home-dual-metric-card:nth-child(5) {
-  --metric-top-image: url("/images/dashboard/Card5Top.jpg");
-  --metric-bottom-image: url("/images/dashboard/Card5Bottom.jpg");
+/* Break on actual dashboard width, not the window (which includes the
+   sidebar). Both groups keep the same layout at every width. */
+@container home-metrics (max-width: 1020px) {
+  .home-metric-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@container home-metrics (max-width: 630px) {
+  .home-metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@container home-metrics (max-width: 410px) {
+  .home-metric-grid { grid-template-columns: 1fr; gap: 9px; }
+  .home-metric-card { min-height: 100px; }
+}
+
+/* Keep the original image for each metric. */
+.home-metric-group-survey .home-metric-card:nth-child(1) {
+  --metric-image: url("/images/dashboard/Card1Top.jpg");
+}
+
+.home-metric-group-survey .home-metric-card:nth-child(2) {
+  --metric-image: url("/images/dashboard/Card2Top.jpg");
+}
+
+.home-metric-group-survey .home-metric-card:nth-child(3) {
+  --metric-image: url("/images/dashboard/Card3Top.jpg");
+}
+
+.home-metric-group-survey .home-metric-card:nth-child(4) {
+  --metric-image: url("/images/dashboard/Card4Top.jpg");
+}
+
+.home-metric-group-survey .home-metric-card:nth-child(5) {
+  --metric-image: url("/images/dashboard/Card5Top.jpg");
+}
+
+.home-metric-group-release .home-metric-card:nth-child(1) {
+  --metric-image: url("/images/dashboard/Card1Bottom.jpg");
+}
+
+.home-metric-group-release .home-metric-card:nth-child(2) {
+  --metric-image: url("/images/dashboard/Card2Bottom.jpg");
+}
+
+.home-metric-group-release .home-metric-card:nth-child(3) {
+  --metric-image: url("/images/dashboard/Card3Bottom.jpg");
+}
+
+.home-metric-group-release .home-metric-card:nth-child(4) {
+  --metric-image: url("/images/dashboard/Card4Bottom.jpg");
+}
+
+.home-metric-group-release .home-metric-card:nth-child(5) {
+  --metric-image: url("/images/dashboard/Card5Bottom.jpg");
 }

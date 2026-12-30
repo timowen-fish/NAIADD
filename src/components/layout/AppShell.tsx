@@ -60,9 +60,7 @@ export default function AppShell({
     activeSection === "distributions" || activeSection === "site-conditions",
   );
   const [workingDataOpen, setWorkingDataOpen] = useState(
-    activeSection === "data-entry" ||
-      activeSection === "drafts" ||
-      activeSection === "submissions",
+    activeSection === "drafts" || activeSection === "submissions" || activeSection === "returned-edits",
   );
   const [dataEntryOpen, setDataEntryOpen] = useState(
     activeSection === "data-entry",
@@ -109,9 +107,9 @@ export default function AppShell({
     }
 
     if (
-      activeSection === "data-entry" ||
       activeSection === "drafts" ||
-      activeSection === "submissions"
+      activeSection === "submissions" ||
+      activeSection === "returned-edits"
     ) {
       setWorkingDataOpen(true);
     }
@@ -234,7 +232,7 @@ export default function AppShell({
     {
       id: "specimens",
       label: "Specimens",
-      complete: surveySession.specimens.length > 0,
+      complete: Boolean(surveySession.specimenFormType && surveySession.specimens.length > 0),
     },
     {
       id: "review",
@@ -242,6 +240,7 @@ export default function AppShell({
       complete: Boolean(
         surveySession.location &&
           surveySession.survey &&
+          surveySession.specimenFormType &&
           surveySession.specimens.length,
       ),
     },
@@ -252,7 +251,7 @@ export default function AppShell({
     if (startupLoading || navigationLoading) return;
 
     const nextSession = saveSurveySession({
-      ...surveySession,
+      ...loadSurveySession(profile.uid),
       currentStep: step,
     });
 
@@ -387,6 +386,57 @@ export default function AppShell({
                 </button>
               )}
 
+              {visibleNavigation.some(item => item.id === "data-entry") && (
+                <div className="app-nav-group">
+                  <button type="button" className={activeSection === "data-entry" ? "active" : ""}
+                    aria-expanded={dataEntryOpen} aria-controls="naiadd-data-entry-navigation"
+                    onClick={() => setDataEntryOpen(current => !current)}>
+                    <span className="app-nav-icon">✎</span>
+                    <span>Data Entry</span>
+                    <span className="app-nav-expand">{dataEntryOpen ? "⌃" : "⌄"}</span>
+                  </button>
+                  {dataEntryOpen && (
+                    <div className="app-nav-children" id="naiadd-data-entry-navigation">
+                      {workflowItems.map(step => (
+                        <button type="button" key={step.id}
+                          aria-current={activeSection === "data-entry" && surveySession.currentStep === step.id ? "step" : undefined}
+                          className={activeSection === "data-entry" && surveySession.currentStep === step.id ? "active-child" : ""}
+                          onClick={() => navigateWorkflow(step.id)}>
+                          <span aria-label={step.complete ? "Complete" : "Not complete"}>{step.complete ? "✓" : "○"}</span>
+                          <span>{step.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {visibleNavigation.some(item => ["drafts", "submissions", "returned-edits"].includes(item.id)) && (
+                <div className="app-nav-group">
+                  <button type="button"
+                    className={["drafts", "submissions", "returned-edits"].includes(activeSection) ? "active" : ""}
+                    aria-expanded={workingDataOpen} aria-controls="naiadd-working-data-navigation"
+                    onClick={() => setWorkingDataOpen(current => !current)}>
+                    <span className="app-nav-icon">▤</span>
+                    <span>My Working Data</span>
+                    <span className="app-nav-expand">{workingDataOpen ? "⌃" : "⌄"}</span>
+                  </button>
+                  {workingDataOpen && (
+                    <div className="app-nav-children" id="naiadd-working-data-navigation">
+                      {visibleNavigation.filter(item => ["drafts", "submissions", "returned-edits"].includes(item.id)).map(item => (
+                        <button type="button" key={item.id}
+                          className={activeSection === item.id ? "active-child" : ""}
+                          aria-current={activeSection === item.id ? "page" : undefined}
+                          onClick={() => navigate(item.id)}>
+                          <span aria-hidden="true">{item.icon}</span>
+                          <span>{item.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {(visibleNavigation.some((item) => item.id === "distributions") ||
                 visibleNavigation.some((item) => item.id === "site-conditions")) && (
                 <div className="app-nav-group">
@@ -425,91 +475,6 @@ export default function AppShell({
                         >
                           <span>☁</span>
                           <span>Site Conditions</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {(visibleNavigation.some((item) => item.id === "data-entry") ||
-                visibleNavigation.some((item) => item.id === "drafts") ||
-                visibleNavigation.some((item) => item.id === "submissions")) && (
-                <div className="app-nav-group">
-                  <button
-                    type="button"
-                    className={
-                      activeSection === "data-entry" ||
-                      activeSection === "drafts" ||
-                      activeSection === "submissions"
-                        ? "active"
-                        : ""
-                    }
-                    aria-expanded={workingDataOpen}
-                    onClick={() => setWorkingDataOpen((current) => !current)}
-                  >
-                    <span className="app-nav-icon">▤</span>
-                    <span>My Working Data</span>
-                    <span className="app-nav-expand">{workingDataOpen ? "⌃" : "⌄"}</span>
-                  </button>
-
-                  {workingDataOpen && (
-                    <div className="app-nav-children app-nav-children-level-one">
-                      {visibleNavigation.some((item) => item.id === "data-entry") && (
-                        <div className="app-nav-group app-nav-subgroup">
-                          <button
-                            type="button"
-                            className={activeSection === "data-entry" ? "active-child" : ""}
-                            aria-expanded={dataEntryOpen}
-                            onClick={() => setDataEntryOpen((current) => !current)}
-                          >
-                            <span>✎</span>
-                            <span>Data Entry</span>
-                            <span className="app-nav-expand">{dataEntryOpen ? "⌃" : "⌄"}</span>
-                          </button>
-
-                          {dataEntryOpen && (
-                            <div className="app-nav-children app-nav-children-level-two">
-                              {workflowItems.map((step) => (
-                                <button
-                                  type="button"
-                                  key={step.id}
-                                  className={
-                                    activeSection === "data-entry" &&
-                                    surveySession.currentStep === step.id
-                                      ? "active-child"
-                                      : ""
-                                  }
-                                  onClick={() => navigateWorkflow(step.id)}
-                                >
-                                  <span>{step.complete ? "✓" : "○"}</span>
-                                  <span>{step.label}</span>
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {visibleNavigation.some((item) => item.id === "drafts") && (
-                        <button
-                          type="button"
-                          className={activeSection === "drafts" ? "active-child" : ""}
-                          onClick={() => navigate("drafts")}
-                        >
-                          <span>▤</span>
-                          <span>Drafts</span>
-                        </button>
-                      )}
-
-                      {visibleNavigation.some((item) => item.id === "submissions") && (
-                        <button
-                          type="button"
-                          className={activeSection === "submissions" ? "active-child" : ""}
-                          onClick={() => navigate("submissions")}
-                        >
-                          <span>✓</span>
-                          <span>Submissions</span>
                         </button>
                       )}
                     </div>

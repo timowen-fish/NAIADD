@@ -14,6 +14,8 @@ import {
   type SubmissionQueueRecord,
 } from "./submissionQueueService";
 import { buildMergePacket } from "./mergePacketService";
+import { sameSurvey } from "./submissionDeliveryModel";
+import { submissionRevision } from "./returnedSubmissionModel";
 
 const SUBMISSIONS_COLLECTION = "submissions";
 const PUBLISHED_DELTAS_COLLECTION = "publishedDeltas";
@@ -534,9 +536,10 @@ async function finalizeDelta(delta: StagedDelta): Promise<string> {
       const currentStatus =
         submissionBusinessStatus(currentSubmission);
 
-      if (currentStatus !== "Approved") {
+      if (currentStatus !== "Approved" || submissionRevision(currentSubmission) !== submissionRevision(source.submission) ||
+          !sameSurvey(currentSubmission, source.submission)) {
         throw new Error(
-          `Submission ${source.documentId} changed to ${currentStatus} before publication completed.`,
+          `Submission ${source.documentId} changed (status ${currentStatus} or a newer biological revision) before publication completed. Refresh and review the current revision.`,
         );
       }
     }

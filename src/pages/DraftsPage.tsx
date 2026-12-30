@@ -21,6 +21,7 @@ import {
 } from "../services/submissionService";
 import { DELIVERY_CHANGED, listLocalDeliveries } from "../services/submissionDeliveryStore";
 import { sameSurvey, type DeliveryRecord } from "../services/submissionDeliveryModel";
+import { confirmedResubmission } from "../services/returnedSubmissionModel";
 import "../styles/DraftsPage.css";
 
 type DraftsPageProps = {
@@ -44,7 +45,8 @@ type DraftStatus =
   | "Merged"
   | "Delivery Pending"
   | "Delivery Blocked"
-  | "Revision Conflict";
+  | "Revision Conflict"
+  | "Returned for Edits";
 
 type DraftSummary = {
   session: SurveySession;
@@ -249,7 +251,7 @@ function matchesFilter(
   }
 
   if (filter === "in-progress") {
-    return status === "In Progress";
+    return status === "In Progress" || status === "Returned for Edits";
   }
 
   if (filter === "ready") {
@@ -445,6 +447,7 @@ function DraftCard({
         </div>
       </div>
 
+      {draft.session.returnedSubmission && <p>DBA correction · revision {draft.session.returnedSubmission.revision}. Resubmit online to the original record.</p>}
       {matchesFilter(draft.status, "delivery") && <p>Check Submission History for the frozen queued copy. Editing this draft does not modify an existing submission.</p>}
       <div className="draft-card-actions">
         <button
@@ -463,7 +466,7 @@ function DraftCard({
         <button
           type="button"
           className="draft-secondary-action"
-          disabled={busy}
+          disabled={busy || !!draft.session.returnedSubmission}
           onClick={onDuplicate}
         >
           Duplicate
@@ -569,8 +572,15 @@ export default function DraftsPage({
           payload: { location: session.location, survey: session.survey, specimens: session.specimens },
         });
         const candidate = remote ?? local?.remoteSubmission ?? null;
-        const submission = candidate && matches(candidate) ? candidate : null;
-        const status: DraftStatus = (local && !matches(local.submission)) || (candidate && !submission)
+        // A correction intentionally differs from the original frozen delivery.
+        // Only the verified *next* revision can close its local draft.
+        const correction = !!session.returnedSubmission || session.id.startsWith("RETURNED_");
+        let correctionConfirmed = false;
+        try { correctionConfirmed = !!remote && confirmedResubmission(remote, session); } catch { /* invalid imported link cannot close a draft */ }
+        const submission = correction
+          ? (correctionConfirmed ? remote : null)
+          : candidate && matches(candidate) ? candidate : null;
+        const status: DraftStatus = correction ? (submission ? draftStatus(session, submission) : "Returned for Edits") : (local && !matches(local.submission)) || (candidate && !submission)
           ? "Revision Conflict"
           : local?.state === "blocked" ? "Delivery Blocked"
           : local?.state === "pending" && !submission ? "Delivery Pending"
@@ -596,7 +606,7 @@ export default function DraftsPage({
   const counts = useMemo(() => {
     return drafts.reduce(
       (result, draft) => {
-        if (draft.status === "In Progress") {
+        if (draft.status === "In Progress" || draft.status === "Returned for Edits") {
           result.inProgress += 1;
         }
 
@@ -697,8 +707,8 @@ export default function DraftsPage({
         "Survey duplicated. The new copy is ready to edit.",
       );
       await refresh({ preserveMessages: true });
-    } catch {
-      setError("This survey could not be duplicated.");
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "This survey could not be duplicated.");
     } finally {
       setBusyId("");
     }

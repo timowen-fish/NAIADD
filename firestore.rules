@@ -18,6 +18,95 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "admin";
     }
 
+    // Existing DBA authority stays admin-only; only active data-entry roles
+    // can submit a correction to their own explicitly returned revision.
+    function isActiveSubmitter() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in [
+          "admin", "power_user", "biologist", "technician"
+        ];
+    }
+
+    function isReturnedRevisionUpdate(submissionId) {
+      let old = resource.data;
+      let next = request.resource.data;
+      let count = old.history.size();
+      let event = next.history[count];
+      return isActiveSubmitter()
+        && old.schemaVersion == 1
+        && next.schemaVersion == 1
+        && old.metadata.ownerUid == request.auth.uid
+        && old.metadata.submittedByUid == request.auth.uid
+        && old.metadata.submissionId == submissionId
+        && old.processing.businessStatus == "Returned"
+        && old.metadata.revision is int
+        && old.metadata.revision >= 1
+        && next.metadata.revision == old.metadata.revision + 1
+        && next.metadata.status == "Queued"
+        && next.metadata.specimenFormType in ["standard_mussel", "quads", "musselrama"]
+        && next.metadata.queuedAt is string
+        && next.metadata.lastResubmittedAt is string
+        && next.metadata.approvedAt == null
+        && next.metadata.rejectedAt == null
+        && next.metadata.rejectionReason == null
+        && next.metadata.diff(old.metadata).affectedKeys().hasOnly([
+          "revision", "status", "specimenFormType", "queuedAt", "lastResubmittedAt",
+          "approvedAt", "rejectedAt", "rejectionReason"
+        ])
+        && next.payload.keys().hasOnly(["location", "survey", "specimens"])
+        && next.payload.location is map
+        && next.payload.survey is map
+        && next.payload.specimens is list
+        && next.processing.businessStatus == "Queued"
+        && next.processing.processingState == "Pending"
+        && next.processing.queuedAt == next.metadata.queuedAt
+        && next.processing.processingStartedAt == null
+        && next.processing.processingCompletedAt == null
+        && next.processing.approvedAt == null
+        && next.processing.approvedByUid == null
+        && next.processing.approvedByDisplayName == null
+        && next.processing.archivedAt == null
+        && next.processing.mergedAt == null
+        && next.processing.mergedByUid == null
+        && next.processing.mergedByDisplayName == null
+        && next.processing.rejectedAt == null
+        && next.processing.rejectionReason == null
+        && next.processing.driveFileId == null
+        && next.processing.driveFileName == null
+        && next.processing.driveWebViewUrl == null
+        && next.processing.lastAttemptAt == null
+        && next.processing.lastErrorCode == null
+        && next.processing.lastErrorMessage == null
+        && next.processing.retryCount == 0
+        && next.processing.validationIssues is list
+        && next.processing.diff(old.processing).affectedKeys().hasOnly([
+          "businessStatus", "processingState", "queuedAt", "processingStartedAt",
+          "processingCompletedAt", "approvedAt", "approvedByUid", "approvedByDisplayName",
+          "archivedAt", "mergedAt", "mergedByUid", "mergedByDisplayName",
+          "rejectedAt", "rejectionReason", "driveFileId", "driveFileName", "driveWebViewUrl",
+          "lastAttemptAt", "lastErrorCode", "lastErrorMessage", "retryCount", "validationIssues"
+        ])
+        && next.history.size() == count + 1
+        && next.history == old.history.concat([event])
+        && event.type == "Resubmitted"
+        && event.actorType == "user"
+        && event.actorUid == request.auth.uid
+        && event.fromBusinessStatus == "Returned"
+        && event.toBusinessStatus == "Queued"
+        && event.fromProcessingState == old.processing.processingState
+        && event.toProcessingState == "Pending"
+        && event.details.revision == next.metadata.revision
+        && next.serverTimestamps.queuedAt == request.time
+        && next.serverTimestamps.lastResubmittedAt == request.time
+        && next.serverTimestamps.diff(old.get("serverTimestamps", {})).affectedKeys()
+             .hasOnly(["queuedAt", "lastResubmittedAt"])
+        && next.diff(old).affectedKeys().hasOnly([
+          "metadata", "payload", "processing", "history", "serverTimestamps"
+        ]);
+    }
+
     match /sites/{siteId} {
       allow read: if isSignedIn();
       allow create, update: if isSignedIn();
@@ -129,7 +218,7 @@ service cloud.firestore {
         && request.resource.data.processing.businessStatus == "Queued"
         && request.resource.data.processing.processingState == "Pending";
 
-      allow update: if isActiveAdmin();
+      allow update: if isActiveAdmin() || isReturnedRevisionUpdate(submissionId);
       allow delete: if isActiveAdmin();
     }
 

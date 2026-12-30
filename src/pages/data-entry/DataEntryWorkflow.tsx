@@ -347,6 +347,13 @@ export default function DataEntryWorkflow({
           Start New Survey
         </button>
       </header>
+      {session.returnedSubmission && (
+        <section className="workflow-returned-note" aria-label="DBA correction instructions">
+          <strong>Returned for Edits · Revision {session.returnedSubmission.revision}</strong>
+          <p>{session.returnedSubmission.reason || "Please contact the DBA for correction instructions."}</p>
+          <span>Returned by {session.returnedSubmission.returnedBy} · Collection ID {session.collectionId} · Resubmit online to the original record.</span>
+        </section>
+      )}
 
       <div className="workflow-step-strip">
         {steps.map((item) => (

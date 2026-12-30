@@ -8,3 +8,15 @@
 .workflow-import h2{margin:0 0 8px;font-size:1.3rem}.workflow-import p{margin:8px 0 16px;color:var(--vadma-text-muted,inherit)}
 .workflow-import-button{display:flex;flex-wrap:wrap;align-items:center;gap:12px;font-weight:700;cursor:pointer}
 .workflow-import-button input{max-width:100%;color:inherit}
+
+.workflow-returned-note {
+  padding: 14px 18px;
+  border: 1px solid rgba(255, 159, 67, .45);
+  border-radius: 12px;
+  background: rgba(255, 159, 67, .09);
+  margin: 0 0 16px;
+  overflow-wrap: anywhere;
+}
+.workflow-returned-note strong { color: var(--vadma-accent, #ffad5c); }
+.workflow-returned-note p { white-space: pre-wrap; margin: 6px 0; }
+.workflow-returned-note span { font-size: .8rem; }

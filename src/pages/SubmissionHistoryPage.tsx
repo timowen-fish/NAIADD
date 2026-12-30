@@ -188,6 +188,7 @@ function searchableText(submission: SurveySubmission): string {
     ),
     currentBusinessStatus(submission),
     currentProcessingState(submission),
+    submission.processing?.returnReason ?? submission.metadata.returnReason ?? "",
   ]
     .join(" ")
     .toLowerCase();
@@ -387,6 +388,7 @@ export default function SubmissionHistoryPage({
       queued,
       merged,
       rejected,
+      returned: submissions.filter(item => currentBusinessStatus(item) === "Returned").length,
       warnings,
     };
   }, [submissions]);
@@ -440,6 +442,7 @@ export default function SubmissionHistoryPage({
         <MetricCard label="Total Submitted" value={summary.total} />
         <MetricCard label="Queued" value={summary.queued} />
         <MetricCard label="Merged" value={summary.merged} />
+        <MetricCard label="Returned" value={summary.returned} />
         <MetricCard label="Rejected" value={summary.rejected} />
       </section>
 
@@ -471,6 +474,7 @@ export default function SubmissionHistoryPage({
             <option value="Approved">Approved</option>
             <option value="Archived">Archived</option>
             <option value="Merged">Merged</option>
+            <option value="Returned">Returned for Edits</option>
             <option value="Rejected">Rejected</option>
             <option value="Draft">Draft</option>
           </select>
@@ -507,7 +511,7 @@ export default function SubmissionHistoryPage({
         <section className="submission-history-empty">
           <span className="submission-history-empty-icon">↻</span>
           <h2>Loading submission history</h2>
-          <p>VADMA is retrieving your Firestore queue records.</p>
+          <p>NAIADD is retrieving your Firestore queue records.</p>
         </section>
       ) : filtered.length === 0 ? (
         <section className="submission-history-empty">
@@ -622,6 +626,7 @@ function SubmissionCard({
       </div>
 
       <div className="submission-history-card-grid">
+        <CardValue label="Revision" value={String(submission.metadata.revision ?? 1)} />
         <CardValue
           label="Collection ID"
           value={submission.metadata.collectionId}
@@ -654,6 +659,12 @@ function SubmissionCard({
         />
       </div>
 
+      {status === "Returned" && (
+        <div className="submission-history-message">
+          <strong>DBA requested changes — open Returned for Edits in My Working Data</strong>
+          <span className="returned-comment">{submission.processing?.returnReason ?? submission.metadata.returnReason ?? "Contact the DBA."}</span>
+        </div>
+      )}
       <div className="submission-history-card-footer">
         <span>
           Submitted by{" "}

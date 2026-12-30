@@ -2,6 +2,7 @@ import { refreshPublishedDataAfterPublication } from "../../services/snapshotSer
 import {
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import type { UserProfile } from "../../types/user";
@@ -14,6 +15,7 @@ import {
   archiveSubmission,
   listSubmissionQueue,
   rejectSubmission,
+  returnSubmissionForEdits,
   retrySubmission,
   submissionBusinessStatus,
   submissionPayload,
@@ -23,6 +25,7 @@ import {
   publishSelectedSubmissions,
   type PublishSelectedSubmissionsResult,
 } from "../../services/publishedDeltaService";
+import { canReturnForEdits, submissionRevision } from "../../services/returnedSubmissionModel";
 import "./DBAMergePortal.css";
 
 type Props = {
@@ -37,6 +40,7 @@ const statusOptions: StatusFilter[] = [
   "Queued",
   "Approved",
   "Merged",
+  "Returned",
   "Rejected",
   "Archived",
   "Draft",
@@ -268,6 +272,45 @@ export default function DBAMergePortal({
   const [actionBusy, setActionBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [successMessage, setSuccessMessage] = useState("");
+  const [returnTarget, setReturnTarget] = useState<{ record: SubmissionQueueRecord; viewer: boolean } | null>(null);
+  const [returnReason, setReturnReason] = useState("");
+  const [returnError, setReturnError] = useState("");
+  const [returnBusy, setReturnBusy] = useState(false);
+  const returnDialog = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    const dialog = returnDialog.current;
+    if (returnTarget && dialog && !dialog.open) dialog.showModal();
+    else if (!returnTarget && dialog?.open) dialog.close();
+  }, [returnTarget]);
+
+  function openReturnDialog(record: SubmissionQueueRecord, viewer = false) {
+    setReturnReason(""); setReturnError(""); setReturnTarget({ record, viewer });
+  }
+
+  async function confirmReturn() {
+    if (!returnTarget || returnBusy || actionBusy || publishing) return;
+    const reason = returnReason.trim();
+    if (!reason || reason.length > 2000) { setReturnError("Enter correction instructions (1–2,000 characters)."); return; }
+    const { record, viewer } = returnTarget;
+    const nextId = viewer ? nextOpenRecord?.documentId : undefined;
+    setReturnBusy(true); setActionBusy(true); setReturnError(""); setMessage(""); setSuccessMessage("");
+    try {
+      await returnSubmissionForEdits(record.documentId, reason, profile, submissionRevision(record.submission));
+      setReturnTarget(null);
+      setSelectedIds(new Set());
+      setSuccessMessage("Submission returned to its original submitter for edits.");
+      if (viewer) setOpenRecord(null);
+      try {
+        const loaded = await listSubmissionQueue();
+        setRecords(loaded);
+        if (nextId) setOpenRecord(loaded.find(item => item.documentId === nextId) ?? null);
+      } catch (error) {
+        setMessage("Return saved, but the refreshed queue could not be read: " + errorMessage(error));
+      }
+    } catch (error) { setReturnError(errorMessage(error)); }
+    finally { setReturnBusy(false); setActionBusy(false); }
+  }
 
   async function loadQueue(): Promise<void> {
     setLoading(true);
@@ -278,17 +321,7 @@ export default function DBAMergePortal({
       const loaded = await listSubmissionQueue();
       setRecords(loaded);
 
-      setSelectedIds((current) => {
-        const availableIds = new Set(
-          loaded.map((item) => item.documentId),
-        );
-
-        return new Set(
-          Array.from(current).filter((id) =>
-            availableIds.has(id),
-          ),
-        );
-      });
+      setSelectedIds(new Set()); // A refreshed record may have a different revision.
     } catch (error) {
       setMessage(errorMessage(error));
     } finally {
@@ -301,7 +334,7 @@ export default function DBAMergePortal({
   }, []);
 
   useEffect(() => {
-    if (actionBusy || publishing || openRecord || loading) return;
+    if (actionBusy || publishing || openRecord || loading || returnTarget || selectedIds.size) return;
     let stopped = false;
     let refreshing = false;
     const refresh = async () => {
@@ -324,7 +357,7 @@ export default function DBAMergePortal({
       window.removeEventListener("online", update);
       window.clearInterval(timer);
     };
-  }, [actionBusy, publishing, openRecord, loading]);
+  }, [actionBusy, publishing, openRecord, loading, returnTarget, selectedIds.size]);
 
   const filteredRecords = useMemo(() => {
     const search = searchText.trim().toLowerCase();
@@ -372,6 +405,7 @@ export default function DBAMergePortal({
       Archived: 0,
       Merged: 0,
       Rejected: 0,
+      Returned: 0,
     };
 
     records.forEach((record) => {
@@ -473,7 +507,7 @@ export default function DBAMergePortal({
 
   async function handleApprove(record: SubmissionQueueRecord) {
     await runSingleAction(
-      () => approveSubmission(record.documentId, profile),
+      () => approveSubmission(record.documentId, profile, submissionRevision(record.submission)),
       "Submission approved.",
     );
   }
@@ -486,7 +520,7 @@ export default function DBAMergePortal({
     if (reason === null) return;
 
     await runSingleAction(
-      () => rejectSubmission(record.documentId, reason, profile),
+      () => rejectSubmission(record.documentId, reason, profile, submissionRevision(record.submission)),
       "Submission rejected.",
     );
   }
@@ -499,14 +533,14 @@ export default function DBAMergePortal({
     if (!confirmed) return;
 
     await runSingleAction(
-      () => archiveSubmission(record.documentId, profile),
+      () => archiveSubmission(record.documentId, profile, submissionRevision(record.submission)),
       "Submission archived.",
     );
   }
 
   async function handleRetry(record: SubmissionQueueRecord) {
     await runSingleAction(
-      () => retrySubmission(record.documentId, profile),
+      () => retrySubmission(record.documentId, profile, submissionRevision(record.submission)),
       "Submission processing retry requested.",
     );
   }
@@ -563,11 +597,11 @@ export default function DBAMergePortal({
     try {
       for (const record of eligible) {
         if (mode === "approve") {
-          await approveSubmission(record.documentId, profile);
+          await approveSubmission(record.documentId, profile, submissionRevision(record.submission));
         } else if (mode === "reject") {
-          await rejectSubmission(record.documentId, reason, profile);
+          await rejectSubmission(record.documentId, reason, profile, submissionRevision(record.submission));
         } else {
-          await archiveSubmission(record.documentId, profile);
+          await archiveSubmission(record.documentId, profile, submissionRevision(record.submission));
         }
       }
 
@@ -632,7 +666,7 @@ export default function DBAMergePortal({
 
     await runViewerAction(
       () =>
-        approveSubmission(openRecord.documentId, profile),
+        approveSubmission(openRecord.documentId, profile, submissionRevision(openRecord.submission)),
       "Submission approved.",
     );
   }
@@ -659,6 +693,7 @@ export default function DBAMergePortal({
           openRecord.documentId,
           trimmedReason,
           profile,
+          submissionRevision(openRecord.submission),
         ),
       "Submission rejected.",
     );
@@ -675,7 +710,7 @@ export default function DBAMergePortal({
 
     await runViewerAction(
       () =>
-        archiveSubmission(openRecord.documentId, profile),
+        archiveSubmission(openRecord.documentId, profile, submissionRevision(openRecord.submission)),
       "Submission archived.",
     );
   }
@@ -684,7 +719,7 @@ export default function DBAMergePortal({
     if (!openRecord) return;
 
     await runViewerAction(
-      () => retrySubmission(openRecord.documentId, profile),
+      () => retrySubmission(openRecord.documentId, profile, submissionRevision(openRecord.submission)),
       "Submission processing retry requested.",
     );
   }
@@ -779,7 +814,7 @@ export default function DBAMergePortal({
           <p>NAIADD Administration</p>
           <h1>DBA Merge Portal</h1>
           <span>
-            Review, approve, reject, archive, and publish Firestore
+            Review, approve, return for edits, reject, archive, and publish Firestore
             submissions to the active NAIADD dataset.
           </span>
         </div>
@@ -805,6 +840,7 @@ export default function DBAMergePortal({
           value={statusCounts.Approved}
           detail="Ready for publication"
         />
+        <StatCard label="Returned" value={statusCounts.Returned} detail="Awaiting submitter corrections" />
         <StatCard
           label="Merged"
           value={statusCounts.Merged}
@@ -968,6 +1004,13 @@ export default function DBAMergePortal({
                           </button>
                         )}
 
+                        {canReturnForEdits(submission) && (
+                          <button type="button" className="dba-action-button return"
+                            onClick={() => openReturnDialog(record)} disabled={actionBusy || publishing}>
+                            Return for Edits
+                          </button>
+                        )}
+
                         {(status === "Queued" ||
                           status === "Approved") && (
                           <button
@@ -1007,7 +1050,11 @@ export default function DBAMergePortal({
                       </div>
                     </div>
 
+                    {status === "Returned" && (
+                      <div className="dba-processing-return"><strong>Correction requested</strong><p>{submission.processing?.returnReason ?? metadata.returnReason}</p></div>
+                    )}
                     <div className="dba-metadata-grid">
+                      <Metadata label="Revision" value={String(metadata.revision ?? 1)} />
                       <Metadata
                         label="Collection ID"
                         value={metadata.collectionId}
@@ -1130,11 +1177,30 @@ export default function DBAMergePortal({
           actionBusy={actionBusy || publishing}
           onApprove={() => void handleViewerApprove()}
           onReject={() => void handleViewerReject()}
+          onReturnForEdits={() => openReturnDialog(openRecord, true)}
           onArchive={() => void handleViewerArchive()}
           onRetry={() => void handleViewerRetry()}
           onClose={() => setOpenRecord(null)}
         />
       )}
+
+      <dialog ref={returnDialog} className="dba-return-dialog" aria-labelledby="dba-return-title"
+        onCancel={event => { event.preventDefault(); if (!returnBusy) setReturnTarget(null); }}>
+        {returnTarget && <>
+          <h2 id="dba-return-title">Return for Edits</h2>
+          <p>Return collection <strong>{returnTarget.record.submission.metadata.collectionId}</strong> to its original submitter. The survey stays out of publication until the corrected revision is reviewed again.</p>
+          <label htmlFor="dba-return-reason">Required correction instructions</label>
+          <textarea id="dba-return-reason" value={returnReason} onChange={event => setReturnReason(event.target.value)}
+            placeholder="Describe the fields or specimens that need correction…" rows={6} maxLength={2000} disabled={returnBusy} />
+          {returnError && <p className="dba-return-error" role="alert">{returnError}</p>}
+          <div className="dba-return-actions">
+            <button type="button" disabled={returnBusy} onClick={() => setReturnTarget(null)}>Cancel</button>
+            <button type="button" className="return" disabled={returnBusy || !returnReason.trim()} onClick={() => void confirmReturn()}>
+              {returnBusy ? "Returning…" : "Return for Edits"}
+            </button>
+          </div>
+        </>}
+      </dialog>
 
       <p className="dba-user-note">
         Signed in as{" "}
@@ -1157,6 +1223,7 @@ function SubmissionViewer({
   actionBusy,
   onApprove,
   onReject,
+  onReturnForEdits,
   onArchive,
   onRetry,
   onClose,
@@ -1171,6 +1238,7 @@ function SubmissionViewer({
   actionBusy: boolean;
   onApprove: () => void;
   onReject: () => void;
+  onReturnForEdits: () => void;
   onArchive: () => void;
   onRetry: () => void;
   onClose: () => void;
@@ -1209,6 +1277,7 @@ function SubmissionViewer({
         target?.tagName === "TEXTAREA" ||
         target?.isContentEditable;
 
+      if (document.querySelector(".dba-return-dialog[open]")) return;
       if (event.key === "Escape") {
         event.preventDefault();
         onClose();
@@ -1430,6 +1499,7 @@ function SubmissionViewer({
           <div className="dba-viewer-title">
             <div className="dba-viewer-title-meta">
               <span className={statusClass(status)}>{status}</span>
+              <span className="dba-viewer-position">Revision {metadata.revision ?? 1}</span>
               <span className="dba-viewer-position">
                 Submission {position} of {total}
               </span>
@@ -1699,6 +1769,12 @@ function SubmissionViewer({
                   </div>
                 )}
 
+                {processing?.returnReason && (
+                  <div className="dba-processing-return">
+                    <strong>{status === "Returned" ? "Correction requested" : "Previous DBA correction instructions"}</strong>
+                    <p>{processing.returnReason}</p>
+                  </div>
+                )}
                 {processing?.rejectionReason && (
                   <div className="dba-processing-rejection">
                     <strong>Rejection reason</strong>
@@ -2022,6 +2098,10 @@ function SubmissionViewer({
               >
                 {actionBusy ? "Working…" : "Approve"}
               </button>
+            )}
+
+            {canReturnForEdits(submission) && (
+              <button type="button" className="return" disabled={actionBusy} onClick={onReturnForEdits}>Return for Edits</button>
             )}
 
             {(status === "Queued" ||

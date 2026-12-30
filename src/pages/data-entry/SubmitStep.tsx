@@ -223,7 +223,7 @@ export default function SubmitStep({
     firstValue(location, ["SiteName", "siteName"]),
   );
 
-  const collectionId = display(
+  const collectionId = session.collectionId || display(
     firstValue(survey, [
       "CollectionID",
       "CollectionId",
@@ -307,13 +307,13 @@ export default function SubmitStep({
 
       if (!result.ok) {
         setFailureCode(result.code);
-        if (result.code === "offline") {
+        if (result.code === "offline" && !session.returnedSubmission) {
           setScreenState("offline");
           return;
         }
         setWarnings(result.warnings);
         const technical = result.cause instanceof Error ? result.cause.message : "";
-        setMessage(result.code === "validation-failed"
+        setMessage(result.code === "validation-failed" && result.errors.length
           ? validationMessage(result.errors)
           : `${result.message}${technical ? " Details: " + technical : ""}`);
         setScreenState("failed");
@@ -400,8 +400,8 @@ export default function SubmitStep({
       <main className="submitStep submitCenteredState">
         <section className="submitResultCard success">
           <div className="submitStateIcon">✓</div>
-          <p className="submitKicker">Submission Complete</p>
-          <h2>Survey delivery confirmed</h2>
+          <p className="submitKicker">{session.returnedSubmission ? "Correction Complete" : "Submission Complete"}</p>
+          <h2>{session.returnedSubmission ? "Corrected revision confirmed" : "Survey delivery confirmed"}</h2>
           <p>
             The matching survey has been read back from NAIADD&apos;s secure Firestore submission system. Its latest DBA status is shown below.
           </p>
@@ -417,6 +417,7 @@ export default function SubmitStep({
               value={submission.metadata.collectionId}
               mono
             />
+            {session.returnedSubmission && <ResultRow label="Revision" value={String(submission.metadata.revision ?? 1)} />}
             <ResultRow label="Waterbody" value={waterbody} />
             <ResultRow label="Site" value={siteName} />
             <ResultRow label="Specimens" value={String(totalSpecimens)} />
@@ -675,15 +676,15 @@ export default function SubmitStep({
         <section className="submitChoiceCard primary">
           <div className="submitChoiceIcon">⇧</div>
           <p className="submitKicker">Completed Survey</p>
-          <h3>Submit to DBA</h3>
+          <h3>{session.returnedSubmission ? "Resubmit to DBA" : "Submit to DBA"}</h3>
           <p>
-            Validate the finished survey, save a permanent submission copy, and send it to the DBA. If offline, delivery resumes in an online session.
+            {session.returnedSubmission ? "Save the corrected revision and send it to the same DBA record. An online session is required; if unavailable, your correction remains saved as a draft." : "Validate the finished survey, save a permanent submission copy, and send it to the DBA. If offline, delivery resumes in an online session."}
           </p>
 
           <ul>
             <li>Builds an immutable survey package</li>
             <li>Runs final validation</li>
-            <li>Creates an auditable submission record</li>
+            <li>{session.returnedSubmission ? "Preserves Submission ID and Collection ID; adds an audited revision" : "Creates an auditable submission record"}</li>
           </ul>
 
           <button
@@ -692,7 +693,7 @@ export default function SubmitStep({
             disabled={screenState === "saving"}
             onClick={submitToDba}
           >
-            Submit Survey
+            {session.returnedSubmission ? "Resubmit Survey" : "Submit Survey"}
           </button>
         </section>
       </div>

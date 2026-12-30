@@ -78,7 +78,7 @@
 
 .dba-stat-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 14px;
   margin: 18px 0;
 }
@@ -1311,3 +1311,46 @@
     width: 100%;
   }
 }
+
+/* Returned is a correction state, distinct from a terminal rejection. */
+.dba-status.returned {
+  color: var(--vadma-accent, #ffad5c);
+  background: rgba(255, 159, 67, .12);
+  border-color: rgba(255, 159, 67, .42);
+}
+.dba-action-button.return,
+.dba-review-action-buttons .return,
+.dba-return-actions .return {
+  color: #1b160f;
+  background: var(--vadma-accent, #ff9f43);
+  border-color: var(--vadma-accent, #ff9f43);
+}
+.dba-processing-return {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 159, 67, .4);
+  background: rgba(255, 159, 67, .08);
+  margin: 10px 0;
+}
+.dba-processing-return p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0 0; }
+.dba-return-dialog {
+  color: var(--ui-text, #ecf2f8);
+  background: var(--ui-panel, #19212c);
+  border: 1px solid rgba(255, 159, 67, .4);
+  border-radius: 15px;
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  padding: 22px;
+}
+.dba-return-dialog::backdrop { background: rgba(0, 0, 0, .65); }
+.dba-return-dialog h2 { font-size: 1.3rem; margin: 0 0 12px; }
+.dba-return-dialog p { line-height: 1.5; overflow-wrap: anywhere; }
+.dba-return-dialog label { display: block; font-weight: 700; margin: 18px 0 8px; }
+.dba-return-dialog textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 120px; color: inherit; background: var(--ui-subtle, #101820); border: 1px solid rgba(148,163,184,.45); border-radius: 9px; padding: 12px; font: inherit; }
+.dba-return-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.dba-return-actions button { padding: 10px 14px; border-radius: 8px; color: inherit; font: inherit; font-weight: 700; background: var(--ui-panel, #26303d); border: 1px solid rgba(148,163,184,.35); cursor: pointer; }
+.dba-return-actions button:disabled { opacity: .5; cursor: not-allowed; }
+.dba-return-error { color: #ff9b9b; }
+
+.dba-return-actions button.return { color: #1b160f; background: var(--vadma-accent, #ff9f43); border-color: var(--vadma-accent, #ff9f43); }

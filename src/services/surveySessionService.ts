@@ -5,6 +5,7 @@ import type {
 import { collection, getDocsFromServer } from "firebase/firestore";
 import { auth, db } from "../firebase";
 import type { SurveySubmission } from "../types/submission";
+import { assertReturnedLink, createReturnedDraft } from "./returnedSubmissionModel";
 import {
   commitBrowserSurveyState,
   commitSubmissionAttempt,
@@ -683,6 +684,24 @@ export async function activateSurveyDraftDurably(
   return session;
 }
 
+/** Resume a revision-specific correction without overwriting an existing local edit. */
+export async function activateReturnedSubmissionForEditing(uid: string, submission: SurveySubmission): Promise<SurveySession> {
+  await flushLocalSurveyStorage(uid);
+  const draft = createReturnedDraft(submission, uid);
+  const existing = getSurveyDraft(uid, draft.id);
+  if (existing) {
+    const link = assertReturnedLink(existing);
+    if (!link || link.returnedAt !== draft.returnedSubmission?.returnedAt || existing.collectionId !== draft.collectionId)
+      throw new Error("The saved correction does not match this return. Preserve it and contact the DBA.");
+    const resumed = activateSurveyDraft(uid, existing.id);
+    await flushSurveyStateBackup(uid);
+    return resumed;
+  }
+  const saved = saveSurveySession(draft);
+  await flushSurveyStateBackup(uid);
+  return saved;
+}
+
 /**
  * Creates a new editable copy of an existing draft.
  *
@@ -700,6 +719,8 @@ export function duplicateSurveyDraft(
   if (!source) {
     throw new Error("Survey draft not found.");
   }
+
+  if (assertReturnedLink(source)) throw new Error("Returned survey corrections cannot be duplicated as new submissions.");
 
   const now = new Date().toISOString();
 

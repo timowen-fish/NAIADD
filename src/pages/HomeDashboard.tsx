@@ -551,13 +551,9 @@ function SceneryHeader({
 type MetricCardProps = {
   title: string;
   value: string;
-  icon: React.ReactNode;
+  icon?: React.ReactNode;
   isLoading: boolean;
-  releaseTitle: string;
-  releaseValue: string;
-  isReleaseLoading: boolean;
-  valueClassName?: string;
-  releaseValueClassName?: string;
+  isSpecies?: boolean;
 };
 
 function MetricCard({
@@ -565,55 +561,29 @@ function MetricCard({
   value,
   icon,
   isLoading,
-  releaseTitle,
-  releaseValue,
-  isReleaseLoading,
-  valueClassName = "",
-  releaseValueClassName = "",
+  isSpecies = false,
 }: MetricCardProps) {
   return (
-    <article className="home-dual-metric-card">
-      <section className="home-dual-metric-half home-dual-metric-survey">
-        <div className="home-dual-metric-heading">
-          <span>{title}</span>
-          <div className="home-dual-metric-icon">{icon}</div>
-        </div>
-        <strong
-          className={[
-            "home-dual-metric-value",
-            isLoading ? "loading" : "",
-            valueClassName,
-          ]
-            .filter(Boolean)
-            .join(" ")}
-          title={!isLoading ? value : undefined}
-        >
-          {isLoading ? "—" : value}
-        </strong>
-      </section>
-
-      <section className="home-dual-metric-half home-dual-metric-release">
-        <div className="home-dual-metric-heading">
-          <span>{releaseTitle}</span>
-        </div>
-        <strong
-          className={[
-            "home-dual-metric-value",
-            "home-dual-metric-release-value",
-            isReleaseLoading ? "loading" : "",
-            releaseValueClassName,
-          ]
-            .filter(Boolean)
-            .join(" ")}
-          title={!isReleaseLoading ? releaseValue : undefined}
-        >
-          {isReleaseLoading ? "—" : releaseValue}
-        </strong>
-      </section>
+    <article className="home-metric-card">
+      <div className="home-metric-card-heading">
+        <span>{title}</span>
+        {icon && <div className="home-metric-card-icon" aria-hidden="true">{icon}</div>}
+      </div>
+      <strong
+        className={[
+          "home-metric-card-value",
+          isLoading ? "loading" : "",
+          isSpecies ? "home-metric-value-species" : "",
+        ]
+          .filter(Boolean)
+          .join(" ")}
+        title={!isLoading ? value : undefined}
+      >
+        {isLoading ? "—" : value}
+      </strong>
     </article>
   );
 }
-
 
 function ChartList({
   rows,
@@ -1330,59 +1300,76 @@ export default function HomeDashboard({ profile }: HomeDashboardProps) {
         </button>
       </section>
 
-      <section className="home-metrics-grid">
-        <MetricCard
-          title="Surveys Completed"
-          value={analytics.summary.surveysCompleted.toLocaleString()}
-          icon={<ClipboardList size={30} />}
-          isLoading={isSnapshotLoading}
-          releaseTitle="Releases Completed"
-          releaseValue={releaseSummary.releasesCompleted.toLocaleString()}
-          isReleaseLoading={isReleaseSummaryLoading}
-        />
+      <div className="home-database-metrics">
+        <section className="home-metric-group home-metric-group-survey" aria-labelledby="home-survey-metrics-title">
+          <h2 id="home-survey-metrics-title" className="home-metric-group-title">Survey Database</h2>
+          <div className="home-metric-grid">
+            <MetricCard
+              title="Surveys Completed"
+              value={analytics.summary.surveysCompleted.toLocaleString()}
+              icon={<ClipboardList size={30} />}
+              isLoading={isSnapshotLoading}
+            />
+            <MetricCard
+              title="Sampled Locations"
+              value={analytics.summary.sitesSampled.toLocaleString()}
+              icon={<MapPin size={30} />}
+              isLoading={isSnapshotLoading}
+            />
+            <MetricCard
+              title="Species Encountered"
+              value={analytics.summary.speciesEncountered.toLocaleString()}
+              icon={<Shell size={30} />}
+              isLoading={isSnapshotLoading}
+            />
+            <MetricCard
+              title="Mussels Processed"
+              value={formatWholeNumber(analytics.summary.musselsProcessed)}
+              icon={<Ruler size={30} />}
+              isLoading={isSnapshotLoading}
+            />
+            <MetricCard
+              title="Most Common Species"
+              value={analytics.summary.mostCommonSpecies}
+              icon={<BarChart3 size={30} />}
+              isLoading={isSnapshotLoading}
+              isSpecies
+            />
+          </div>
+        </section>
 
-        <MetricCard
-          title="Sampled Locations"
-          value={analytics.summary.sitesSampled.toLocaleString()}
-          icon={<MapPin size={30} />}
-          isLoading={isSnapshotLoading}
-          releaseTitle="Release Locations"
-          releaseValue={releaseSummary.releaseLocations.toLocaleString()}
-          isReleaseLoading={isReleaseSummaryLoading}
-        />
-
-        <MetricCard
-          title="Species Encountered"
-          value={analytics.summary.speciesEncountered.toLocaleString()}
-          icon={<Shell size={30} />}
-          isLoading={isSnapshotLoading}
-          releaseTitle="Species Propagated"
-          releaseValue={releaseSummary.speciesPropagated.toLocaleString()}
-          isReleaseLoading={isReleaseSummaryLoading}
-        />
-
-        <MetricCard
-          title="Mussels Processed"
-          value={formatWholeNumber(analytics.summary.musselsProcessed)}
-          icon={<Ruler size={30} />}
-          isLoading={isSnapshotLoading}
-          releaseTitle="Mussels Propagated"
-          releaseValue={formatWholeNumber(releaseSummary.musselsPropagated)}
-          isReleaseLoading={isReleaseSummaryLoading}
-        />
-
-        <MetricCard
-          title="Most Common Species"
-          value={analytics.summary.mostCommonSpecies}
-          icon={<BarChart3 size={30} />}
-          isLoading={isSnapshotLoading}
-          releaseTitle="Highest Propagated Species"
-          releaseValue={releaseSummary.highestPropagatedSpecies}
-          isReleaseLoading={isReleaseSummaryLoading}
-          valueClassName="home-metric-value-species"
-          releaseValueClassName="home-metric-value-species"
-        />
-      </section>
+        <section className="home-metric-group home-metric-group-release" aria-labelledby="home-release-metrics-title">
+          <h2 id="home-release-metrics-title" className="home-metric-group-title">Release Database</h2>
+          <div className="home-metric-grid">
+            <MetricCard
+              title="Releases Completed"
+              value={releaseSummary.releasesCompleted.toLocaleString()}
+              isLoading={isReleaseSummaryLoading}
+            />
+            <MetricCard
+              title="Release Locations"
+              value={releaseSummary.releaseLocations.toLocaleString()}
+              isLoading={isReleaseSummaryLoading}
+            />
+            <MetricCard
+              title="Species Propagated"
+              value={releaseSummary.speciesPropagated.toLocaleString()}
+              isLoading={isReleaseSummaryLoading}
+            />
+            <MetricCard
+              title="Mussels Propagated"
+              value={formatWholeNumber(releaseSummary.musselsPropagated)}
+              isLoading={isReleaseSummaryLoading}
+            />
+            <MetricCard
+              title="Highest Propagated Species"
+              value={releaseSummary.highestPropagatedSpecies}
+              isLoading={isReleaseSummaryLoading}
+              isSpecies
+            />
+          </div>
+        </section>
+      </div>
 
       <section className="home-draft-strip">
         <span>Saved survey drafts</span>

@@ -1,4 +1,5 @@
 import type { SurveySession } from "../types/surveySession";
+import { assertReturnedLink } from "./returnedSubmissionModel.ts";
 
 const FORMAT = "NAIADD_SURVEY_FILE";
 function record(value: unknown): value is Record<string, unknown> {
@@ -28,7 +29,9 @@ export function parseSurveyFile(input: unknown, uid: string): SurveySession {
     throw new Error("Invalid or unsupported NAIADD survey file.");
   }
   if (source.ownerUid !== uid) throw new Error("This survey belongs to another account. Sign in with its original account to restore it.");
-  return { ...(source as unknown as SurveySession), currentStep: "review", version: 1 };
+  const session = { ...(source as unknown as SurveySession), currentStep: "review" as const, version: 1 as const };
+  assertReturnedLink(session);
+  return session;
 }
 
 export function downloadSurveyFile(session: SurveySession): void {

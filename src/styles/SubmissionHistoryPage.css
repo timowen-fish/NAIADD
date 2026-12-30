@@ -61,7 +61,7 @@
 
 .submission-history-metrics {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
   gap: 14px;
   margin-bottom: 16px;
 }
@@ -619,3 +619,10 @@
 .submission-history-local-queue article div { min-width: 0; flex: 1; overflow-wrap: anywhere; }
 .submission-history-local-queue article p { margin: .3rem 0; }
 .submission-history-local-queue small { display: block; margin-bottom: .25rem; }
+
+.submission-status.returned {
+  color: var(--vadma-accent, #ffad5c);
+  background: rgba(255, 159, 67, .12);
+  box-shadow: inset 0 0 0 1px rgba(255, 159, 67, .4);
+}
+.returned-comment { white-space: pre-wrap; overflow-wrap: anywhere; }

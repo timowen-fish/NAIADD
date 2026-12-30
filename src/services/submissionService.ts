@@ -3,6 +3,8 @@ import {
   doc,
   getDocFromServer,
   getDocsFromServer,
+  runTransaction,
+  serverTimestamp,
   query,
   where,
   type DocumentData,
@@ -15,8 +17,9 @@ import {
   retryDelay, sameSurvey, verifyDelivery, type DeliveryRecord,
 } from "./submissionDeliveryModel";
 import {
-  listLocalDeliveries, mirrorDelivery, putDelivery, readHistory, restoreHelperDeliveries, writeHistory,
+  cacheVerifiedRevision, listLocalDeliveries, mirrorDelivery, putDelivery, readHistory, restoreHelperDeliveries, writeHistory,
 } from "./submissionDeliveryStore";
+import { assertReturnedLink, confirmedResubmission, makeResubmission, matchesReturnedSource } from "./returnedSubmissionModel";
 import type { UserProfile, UserRole } from "../types/user";
 import { hasPermission } from "../utils/permissions";
 import {
@@ -432,6 +435,7 @@ export function buildSurveySubmission(
 
     appVersion: input.appVersion ?? DEFAULT_APP_VERSION,
     schemaVersion: SUBMISSION_SCHEMA_VERSION,
+    revision: 1,
     specimenFormType: session.specimenFormType ?? null,
 
     createdAt: nowIso,
@@ -664,6 +668,92 @@ export async function retrySubmissionDelivery(profile: UserProfile, id: string):
   await deliver(record);
 }
 
+// Corrections use the original document and an optimistic revision check, not
+// the create-only delivery queue. A local draft/attempt is retained on failure.
+async function resubmitReturnedSurvey(input: SubmitSurveyInput): Promise<SubmitSurveyResult> {
+  const draft = input.session;
+  const uid = input.submitter.uid;
+  const link = assertReturnedLink(draft)!;
+  const built = buildSurveySubmission({ ...input, submissionId: link.submissionId, status: "Queued" });
+  if (!built.ok) return failure("validation-failed", "The correction contains validation errors.", { errors: built.errors, warnings: built.warnings });
+  const warnings = built.warnings;
+  try {
+    await commitSubmissionAttempt(cleanJson({
+      ...built.submission,
+      metadata: { ...built.submission.metadata, revision: link.revision + 1, returnedAt: link.returnedAt, returnReason: link.reason },
+    }) as SurveySubmission);
+  } catch (error) {
+    return failure("local-backup-failed", "The correction was not sent because its local archive could not be saved.", { warnings, cause: error });
+  }
+  if (!canDeliver(uid)) {
+    const archived = await flushHelperArchives(uid).catch(() => false);
+    return failure("offline", "Correction saved locally. Open NAIADD online with the original account, then resubmit this draft. Corrections are not sent automatically.", { warnings, physicalBackupPending: !archived });
+  }
+  const ref = doc(db, SUBMISSIONS_COLLECTION, link.submissionId);
+  async function readBack(): Promise<SurveySubmission | null> {
+    if (!canDeliver(uid)) throw new Error("The matching online session is required.");
+    const snapshot = await bounded(getDocFromServer(ref));
+    if (!canDeliver(uid) || snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) throw new Error("Server revision could not be verified.");
+    return snapshot.exists() ? documentSubmission(snapshot.data()) : null;
+  }
+  async function success(remote: SurveySubmission): Promise<SubmitSurveyResult> {
+    // Refresh the cached record in place; the original create-only queue
+    // receipt remains immutable and can never overwrite the newer server revision.
+    try { await cacheVerifiedRevision(uid, remote); } catch (error) { console.warn("Revision receipt cache pending:", error); }
+    let archived = false;
+    try { archived = await flushHelperArchives(uid); } catch (error) { console.warn(error); }
+    return { ok: true, delivery: "confirmed", deliveryMessage: "Corrected revision verified with Firestore.",
+      submission: remote, submissionId: link.submissionId, warnings, physicalBackupPending: !archived };
+  }
+  try {
+    const prior = await readBack();
+    if (!prior) throw new Error("The original submission no longer exists.");
+    if (confirmedResubmission(prior, draft)) return await success(prior);
+    if (!matchesReturnedSource(prior, draft)) throw new Error("This revision is no longer returned for edits. Refresh the list; your correction is retained.");
+    const next = makeResubmission(prior, draft, warnings);
+    // Preserve both the server's prior biological payload and corrected
+    // revision in durable archives before allowing the transaction to write.
+    await commitSubmissionAttempt(prior);
+    await commitSubmissionAttempt(next);
+    void flushHelperArchives(uid).catch(console.warn);
+    try {
+      await bounded(runTransaction(db, async transaction => {
+        const profile = await transaction.get(doc(db, "users", uid));
+        const snapshot = await transaction.get(ref);
+        if (!canDeliver(uid) || !profile.exists() || profile.data()?.active !== true ||
+            !["admin", "power_user", "biologist", "technician"].includes(String(profile.data()?.role))) {
+          throw new DeliveryError("permission-denied", "An active account with survey submission permission is required.");
+        }
+        if (!snapshot.exists()) throw new Error("The original submission no longer exists.");
+        const current = documentSubmission(snapshot.data());
+        if (current && confirmedResubmission(current, draft)) return;
+        if (!current || !matchesReturnedSource(current, draft) ||
+            JSON.stringify(cleanJson(current)) !== JSON.stringify(cleanJson(prior))) {
+          throw new DeliveryError("conflict", "The DBA record changed since you opened it. Refresh Returned for Edits; no data was overwritten.");
+        }
+        transaction.update(ref, {
+          metadata: next.metadata, payload: next.payload, processing: next.processing, history: next.history,
+          "serverTimestamps.queuedAt": serverTimestamp(), "serverTimestamps.lastResubmittedAt": serverTimestamp(),
+        });
+      }, { maxAttempts: 3 }), 30000);
+    } catch (error) {
+      // An interrupted acknowledgement can still be a successful write.
+      const remote = await readBack().catch(() => null);
+      if (remote && confirmedResubmission(remote, draft)) return await success(remote);
+      throw error;
+    }
+    const confirmed = await readBack();
+    if (!confirmed || !confirmedResubmission(confirmed, draft))
+      throw new Error("The corrected revision was not confirmed. Retry the same draft to reconcile it safely.");
+    return await success(confirmed);
+  } catch (error) {
+    const archived = await flushHelperArchives(uid).catch(() => false);
+    const code = String(asRecord(error).code ?? "");
+    return failure(code === "permission-denied" ? "permission-denied" : "firestore-write-failed",
+      "The correction was not confirmed. Your local draft and submission attempts are retained.", { warnings, cause: error, physicalBackupPending: !archived });
+  }
+}
+
 export async function submitSurvey(input: SubmitSurveyInput): Promise<SubmitSurveyResult> {
   const uid = input.submitter.uid;
   if (auth.currentUser && auth.currentUser.uid !== uid) {
@@ -671,6 +761,11 @@ export async function submitSurvey(input: SubmitSurveyInput): Promise<SubmitSurv
   }
   if (!uid || input.session.ownerUid !== uid) {
     return failure("owner-mismatch", "This survey belongs to a different user and cannot be submitted from this account.");
+  }
+  try {
+    if (assertReturnedLink(input.session)) return await resubmitReturnedSurvey(input);
+  } catch (error) {
+    return failure("validation-failed", error instanceof Error ? error.message : "Invalid correction link.", { cause: error });
   }
   const id = await deliveryId(uid, collectionIdFromSession(input.session));
   const built = buildSurveySubmission({ ...input, submissionId: id, status: "Queued" });
@@ -728,7 +823,7 @@ export async function listMySubmissions(ownerUid: string, maximumResults = DEFAU
   const snapshot = await bounded(getDocsFromServer(query(collection(db, SUBMISSIONS_COLLECTION), where("metadata.ownerUid", "==", ownerUid))));
   if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites || !canDeliver(ownerUid)) throw new Error("Server history could not be verified.");
   const records = snapshot.docs.map(item => documentSubmission(item.data()))
-    .filter((item): item is SurveySubmission => item !== null)
+    .filter((item): item is SurveySubmission => item !== null && item.metadata.ownerUid === ownerUid)
     .sort((left, right) => right.metadata.createdAt.localeCompare(left.metadata.createdAt));
   return records.slice(0, Math.max(1, maximumResults));
 }
