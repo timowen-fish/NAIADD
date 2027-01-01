@@ -1,3 +1,4 @@
+import { releaseSignature, releaseSnapshotRows } from "./releaseSnapshotModel";
 import { doc, getDocFromServer } from "firebase/firestore";
 import { auth, db } from "../firebase";
 import { boundedDatabaseRequest, fetchProductionOverlay } from "./publishedDatasetReader";
@@ -706,13 +707,13 @@ async function performSync(force: boolean, supplied?: SnapshotConfiguration): Pr
     index = {id:COLLECTION_INDEX_RECORD_ID,version:configuration.version,cachedAt,records};
   }
   if (!snapshot || !index || !snapshot.meta.snapshotHmac || !snapshot.meta.indexHmac) throw new Error("No complete downloaded snapshot.");
-  const overlay = await fetchProductionOverlay(configuration.version,snapshot.meta.snapshotHmac,snapshot.meta.indexHmac,old?.overlay ?? null);
+  const overlay = await fetchProductionOverlay(configuration.version,snapshot.meta.snapshotHmac,snapshot.meta.indexHmac,old?.overlay ?? null,force);
   assertOverlay(overlay,configuration.version,snapshot.meta.snapshotHmac,snapshot.meta.indexHmac);
   const latest = await fetchSnapshotConfiguration();
   if (latest.version !== configuration.version || latest.snapshotKey !== configuration.snapshotKey ||
       latest.snapshotUrl !== configuration.snapshotUrl || latest.snapshotIndexUrl !== configuration.snapshotIndexUrl ||
       auth.currentUser?.uid !== uid) throw new Error("Production configuration or account changed during sync. Retry Sync Database.");
-  const revisionBytes = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(stableSerialize([deltaSignature(overlay.index),overlay.registeredSites])));
+  const revisionBytes = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(stableSerialize([deltaSignature(overlay.index),overlay.registeredSites,releaseSignature(overlay.release)])));
   const dataRevision = Array.from(new Uint8Array(revisionBytes),b => b.toString(16).padStart(2,"0")).join("");
   const value: ProductionCache = {snapshot:{...snapshot,meta:{...snapshot.meta,dataRevision,publishedCheckedAt:overlay.checkedAt}},index,overlay};
   await commitProduction(value);
@@ -721,7 +722,7 @@ async function performSync(force: boolean, supplied?: SnapshotConfiguration): Pr
   const rows = overlay.index.activeDeltas.reduce((sum,d)=>sum+d.rowCount,0);
   return {
     state:"updated",version:configuration.version,sizeMB:formatMegabytes(snapshot.blob.size),helperSynced,
-    message:`Synchronized snapshot ${configuration.version} and ${rows.toLocaleString()} published delta rows. ${helperSynced ? (workspace.legacyFilesSynced ? "Workspace copy and compatibility files confirmed." : "Workspace bundle confirmed; legacy snapshot files need a refresh.") : "Browser copy confirmed; workspace copy not confirmed (helper may be unavailable or outdated)."}`
+    message:`Synchronized snapshot ${configuration.version} and ${rows.toLocaleString()} published survey rows; ${overlay.release ? releaseSnapshotRows(overlay.release).length.toLocaleString() : "0"} release snapshot rows (${overlay.release?.baseVersion ?? "not loaded"}; ${overlay.release?.hostedFingerprint ? "hosted base" : "bundled migration base"}). ${helperSynced ? (workspace.legacyFilesSynced ? "Workspace copy and compatibility files confirmed." : "Workspace bundle confirmed; legacy snapshot files need a refresh.") : "Browser copy confirmed; workspace copy not confirmed (helper may be unavailable or outdated)."}`
   };
 }
 function runSync(force: boolean, configuration?: SnapshotConfiguration): Promise<SnapshotSyncStatus> {
@@ -812,6 +813,18 @@ export async function readProductionDataset(options: Pick<SnapshotReadOptions,"c
   const base=await readBaseRows(value.snapshot,options);
   const delta=projectRows(activeRows(value.overlay),options.columns);
   return {rows:base.concat(delta),meta:value.snapshot.meta,overlay:value.overlay,baseRowCount:base.length,deltaRowCount:delta.length};
+}
+// Read the rows and their metadata from one committed release snapshot.
+export async function readReleaseSnapshotDataset() {
+  const value = await getProductionCache();
+  const release = value?.overlay?.release;
+  return release ? {rows:releaseSnapshotRows(release),baseVersion:release.baseVersion,
+    hosted:!!release.hostedFingerprint,checkedAt:release.checkedAt,productionRevision:productionRevisionFromMetadata(value!.snapshot.meta),
+    publishedRowCount:release.deltas.reduce((sum,d)=>sum+d.rows.length,0)} : null;
+}
+// null means this workstation has not yet synchronized the release snapshot.
+export async function readReleaseSnapshotRows(): Promise<DataRow[] | null> {
+  return (await readReleaseSnapshotDataset())?.rows ?? null;
 }
 export async function readProductionRows(options: Pick<SnapshotReadOptions,"columns"> = {}): Promise<DataRow[]> {
   return (await readProductionDataset(options)).rows;

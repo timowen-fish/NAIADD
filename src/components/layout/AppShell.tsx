@@ -17,6 +17,7 @@ import type {
   DataEntryStep,
   SurveySession,
 } from "../../types/surveySession";
+import { isReleaseDraft, validateReleaseDetails, validateReleaseBatch, validateReleaseDraft } from "../../services/releaseEntryModel";
 import NavigationLoadingOverlay from "./NavigationLoadingOverlay";
 import "../../styles/AppShell.css";
 
@@ -226,18 +227,18 @@ export default function AppShell({
     },
     {
       id: "survey",
-      label: "Survey Information",
-      complete: Boolean(surveySession.survey),
+      label: isReleaseDraft(surveySession) ? "Release Information" : "Survey Information",
+      complete: isReleaseDraft(surveySession) ? validateReleaseDetails(surveySession.survey).length===0 : Boolean(surveySession.survey),
     },
     {
       id: "specimens",
-      label: "Specimens",
-      complete: Boolean(surveySession.specimenFormType && surveySession.specimens.length > 0),
+      label: isReleaseDraft(surveySession) ? "Release Batches" : "Specimens",
+      complete: Boolean(surveySession.specimenFormType && surveySession.specimens.length > 0 && (!isReleaseDraft(surveySession) || surveySession.specimens.every((row,i)=>!validateReleaseBatch(row,i).length))),
     },
     {
       id: "review",
       label: "Review",
-      complete: Boolean(
+      complete: isReleaseDraft(surveySession) ? validateReleaseDraft(surveySession).length===0 : Boolean(
         surveySession.location &&
           surveySession.survey &&
           surveySession.specimenFormType &&

@@ -12,7 +12,8 @@ import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 
 import type { LocationRecord } from "../../types/location";
-import { getSiteIndex, saveCurrentLocation } from "../../services/siteService";
+import type { RecordKind } from "../../types/surveySession";
+import { getSiteIndex } from "../../services/siteService";
 import { useProductionRevision } from "../../hooks/useProductionRevision";
 import { WORKFLOW_SESSION_EVENT } from "../../services/surveySessionService";
 import { DELIVERY_CHANGED } from "../../services/submissionDeliveryStore";
@@ -23,9 +24,10 @@ type LocationTable = LocationRecord & Record<string, unknown>;
 
 type ExistingSiteStepProps = {
   uid: string;
+  recordKind?: RecordKind;
   onBack: () => void;
   savedLocation?: LocationRecord | null;
-  onLocationSaved: (locationTable: LocationRecord) => void;
+  onLocationSaved: (locationTable: LocationRecord) => Promise<void>;
 };
 
 type BasemapType = "dark" | "satellite" | "street";
@@ -203,11 +205,6 @@ function isCountySearchResult(result: NominatimLocationResult) {
   );
 }
 
-function asString(value: unknown): string { return value==null?"":String(value); }
-function asNumber(value: unknown): number {
-  if (value === null || value === undefined || String(value).trim()==="") return NaN;
-  const n=Number(value); return Number.isFinite(n)?n:NaN;
-}
 function MapSizeInvalidator({
   basemap,
   siteCount,
@@ -301,6 +298,7 @@ function FlyToCurrentLocation({
 
 function ExistingSiteStep({
   uid,
+  recordKind = "survey",
   onBack,
   savedLocation = null,
   onLocationSaved,
@@ -316,6 +314,8 @@ function ExistingSiteStep({
   const [loading, setLoading] = useState(true);
   const [refreshingSites, setRefreshingSites] = useState(false);
   const [siteStatusMessage, setSiteStatusMessage] = useState("");
+  const [savingSite, setSavingSite] = useState(false);
+  const savingSiteRef = useRef(false);
   const [dataSource, setDataSource] =
     useState<ExistingSiteDataSource>("empty");
   const [isOnline, setIsOnline] = useState(navigator.onLine);
@@ -360,13 +360,18 @@ function ExistingSiteStep({
   async function loadSitesFromSources(refresh = false) {
     const id = ++requestId.current;
     if (refresh) {manualRefresh.current=true;setRefreshingSites(true);}
-    setSiteStatusMessage(refresh ? "Refreshing production, registered, draft and pending sites…" : "Loading NAIADD sites…");
+    const databaseName=recordKind==="release" ? "Release" : "Survey";
+    setSiteStatusMessage(refresh ? `Refreshing ${databaseName} Database sites…` : `Loading ${databaseName} Database sites…`);
     try {
-      const result = await getSiteIndex(uid,refresh);
+      const result = await getSiteIndex(uid,refresh,recordKind);
       if (id!==requestId.current) return;
-      setSites(result.sites as unknown as SiteRecord[]);
-      setDataSource(result.sites.length ? (result.cached ? "cached" : "snapshot") : "empty");
-      setSiteStatusMessage(`Published mapped sites: ${result.publishedCount.toLocaleString()} · Additional registered/draft/pending sites: ${Math.max(0,result.sites.length-result.publishedCount).toLocaleString()}.` +
+      const combined = new Map(result.sites.map(site => [site.SiteID,site]));
+      if (savedLocation?.EntryMode === "existing" && !combined.has(savedLocation.SiteID))
+        combined.set(savedLocation.SiteID,savedLocation);
+      const allSites = [...combined.values()];
+      setSites(allSites as unknown as SiteRecord[]);
+      setDataSource(allSites.length ? (result.cached ? "cached" : "snapshot") : "empty");
+      setSiteStatusMessage(`${databaseName} Database: ${result.publishedCount.toLocaleString()} published sites · ${Math.max(0,result.sites.length-result.publishedCount).toLocaleString()} additional local/registered sites.` +
         (result.warnings.length ? " " + result.warnings.join(" ") : ""));
     } catch (error) {
       if(id===requestId.current) setSiteStatusMessage(error instanceof Error?error.message:"Unable to load sites.");
@@ -377,7 +382,7 @@ function ExistingSiteStep({
   function refreshSiteCache() { if(!manualRefresh.current) void loadSitesFromSources(true); }
   useEffect(()=>{
     if (!manualRefresh.current) void loadSitesFromSources();
-  },[uid,revision]);
+  },[uid,revision,recordKind]);
   useEffect(()=>{
     const reload=()=>{if(!manualRefresh.current) void loadSitesFromSources();};
     window.addEventListener(WORKFLOW_SESSION_EVENT,reload);
@@ -387,7 +392,7 @@ function ExistingSiteStep({
       window.removeEventListener(WORKFLOW_SESSION_EVENT,reload);
       window.removeEventListener(DELIVERY_CHANGED,reload);
     };
-  },[uid]);
+  },[uid,recordKind]);
 
   useEffect(() => {
     if (
@@ -464,86 +469,27 @@ function ExistingSiteStep({
     setSelectedSiteId(site.SiteID);
   }
 
-  function saveSiteAndContinue(site: SiteRecord) {
+  async function saveSiteAndContinue(site: SiteRecord) {
+    if (savingSiteRef.current) return;
+    savingSiteRef.current = true;
+    setSavingSite(true);
     try {
-      /*
-       * Keep the selected location entirely JSON/Firestore safe.
-       *
-       * This mirrors the working VADMA implementation: every optional text
-       * field is materialized as an empty string instead of `undefined`.
-       * Firestore rejects undefined field values when the updated survey
-       * session is autosaved immediately after advancing to Step 2.
-       */
-      const downstreamLat = asNumber(site.DownstreamLat);
-      const downstreamLong = asNumber(site.DownstreamLong);
-      const upstreamLat = asNumber(site.UpstreamLat);
-      const upstreamLong = asNumber(site.UpstreamLong);
-
-      const safeSite: LocationRecord = {
-        EntryMode: "existing",
-        SiteID: asString(site.SiteID).trim(),
-        SiteID_AccessDB: asString(site.SiteID_AccessDB).trim(),
-        SiteID_Previous: asString(site.SiteID_Previous).trim(),
-        SiteName: asString(site.SiteName).trim(),
-        Waterbody: asString(site.Waterbody).trim(),
-
-        LatitudeDD: downstreamLat,
-        LongitudeDD: downstreamLong,
-        DownstreamLat: downstreamLat,
-        DownstreamLong: downstreamLong,
-
-        UpstreamLat: Number.isFinite(upstreamLat)
-          ? upstreamLat
-          : null,
-        UpstreamLong: Number.isFinite(upstreamLong)
-          ? upstreamLong
-          : null,
-
-        LocDescription: asString(site.LocDescription).trim(),
-        County: asString(site.County).trim(),
-        State: asString(site.State).trim(),
-        RiverBasin: asString(site.RiverBasin).trim(),
-        HUC7: asString(site.HUC7).trim(),
-        PhysiographicProvince: asString(
-          site.PhysiographicProvince,
-        ).trim(),
-        RoadName: asString(site.RoadName).trim(),
-        RoadNumber: asString(site.RoadNumber).trim(),
-        createdBy: asString(site.createdBy).trim(),
-      };
-
-      if (
-        !safeSite.SiteID ||
-        !safeSite.SiteName ||
-        !Number.isFinite(safeSite.LatitudeDD) ||
-        !Number.isFinite(safeSite.LongitudeDD) ||
-        !Number.isFinite(safeSite.DownstreamLat) ||
-        !Number.isFinite(safeSite.DownstreamLong)
-      ) {
-        throw new Error(
-          "The selected site does not contain valid NAIADD location information.",
-        );
-      }
-
-      saveCurrentLocation(safeSite);
-      onLocationSaved(safeSite);
+      // The workflow validates and checkpoints the selected location in the
+      // owner-scoped draft before moving to the information step.
+      await onLocationSaved({ ...site, EntryMode: "existing" });
     } catch (error) {
-      console.error(
-        "Unable to use the selected existing site:",
-        error,
-      );
-
-      setSiteStatusMessage(
-        error instanceof Error
-          ? `Unable to use this site: ${error.message}`
-          : "Unable to use the selected site.",
-      );
+      console.error("Unable to use the selected existing site:", error);
+      setSiteStatusMessage(error instanceof Error
+        ? `Unable to save this site locally: ${error.message}`
+        : "Unable to save the selected site locally.");
+    } finally {
+      savingSiteRef.current = false;
+      setSavingSite(false);
     }
   }
 
   function saveSelectedSite() {
-    if (!selectedSite) return;
-    saveSiteAndContinue(selectedSite);
+    if (selectedSite) void saveSiteAndContinue(selectedSite);
   }
 
   function zoomToCurrentLocation() {
@@ -655,7 +601,7 @@ function ExistingSiteStep({
         <div className="stepIcon">⧉</div>
 
         <div>
-          <p className="stepKicker">Use Existing Sampling Site</p>
+          <p className="stepKicker">Use Existing {recordKind === "release" ? "Release" : "Sampling"} Site</p>
           <h1>Existing Site Location</h1>
           <p>
             Search by site name, waterbody, SiteID, or county, then confirm the
@@ -669,7 +615,7 @@ function ExistingSiteStep({
           <div>
             <h2>Search Sites</h2>
             <p className="thinText">
-              {sites.length.toLocaleString()} NAIADD site
+              {sites.length.toLocaleString()} {recordKind === "release" ? "Release Database" : "Survey Database"} site
               {sites.length === 1 ? "" : "s"} loaded.
             </p>
           </div>
@@ -977,7 +923,8 @@ function ExistingSiteStep({
                     <button
                       type="button"
                       className="popupButton"
-                      onClick={() => saveSiteAndContinue(site)}
+                      disabled={savingSite}
+                      onClick={() => void saveSiteAndContinue(site)}
                     >
                       Select Site
                     </button>
@@ -1041,9 +988,10 @@ function ExistingSiteStep({
             <button
               type="button"
               className="primaryActionBtn"
+              disabled={savingSite}
               onClick={saveSelectedSite}
             >
-              Use This Site
+              {savingSite ? "Saving…" : "Use This Site"}
             </button>
           </div>
         </section>
@@ -1054,9 +1002,10 @@ function ExistingSiteStep({
           <button
             type="button"
             className="mobileStepPrimaryAction"
+            disabled={savingSite}
             onClick={saveSelectedSite}
           >
-            Use This Site
+            {savingSite ? "Saving…" : "Use This Site"}
           </button>
         </div>
       )}

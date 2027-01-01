@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { UserProfile } from "../../types/user";
-import { submitSurvey } from "../../services/submissionService";
+import { isReleaseDraft } from "../../services/releaseEntryModel";
+import { submitSurvey, submitRelease } from "../../services/submissionService";
 import {
   saveSurveySession, flushLocalSurveyStorage, flushSurveyStateBackup,
 } from "../../services/surveySessionService";
@@ -111,6 +112,7 @@ function specimenTypeLabel(
     return "Standard Mussel Processing";
   }
 
+  if (type === "release_batch") return "Release Batches";
   if (type === "quads") return "Quads";
   if (type === "musselrama") return "Musselrama";
 
@@ -154,6 +156,8 @@ export default function SubmitStep({
     SubmissionValidationIssue[]
   >([]);
 
+  const release = isReleaseDraft(session);
+  const label = release ? "Release" : "Survey";
   const location = asRecord(session.location);
   const survey = asRecord(session.survey);
 
@@ -170,7 +174,7 @@ export default function SubmitStep({
       rows.filter((row) => {
         const scientificName = display(
           firstValue(row, [
-            "ScientificName",
+            "ScientificName", "Scientific Name",
             "scientificName",
           ]),
           "",
@@ -190,7 +194,7 @@ export default function SubmitStep({
         (sum, row) =>
           sum +
           (numeric(
-            firstValue(row, ["Quantity", "quantity"]),
+            firstValue(row, ["Quantity", "quantity", "Release Count"]),
           ) ?? 1),
         0,
       ),
@@ -204,7 +208,7 @@ export default function SubmitStep({
           .map((row) =>
             display(
               firstValue(row, [
-                "ScientificName",
+                "ScientificName", "Scientific Name",
                 "scientificName",
               ]),
               "",
@@ -235,7 +239,7 @@ export default function SubmitStep({
 
   const surveyType = display(
     firstValue(survey, [
-      "Survey_Type",
+      "Survey_Type", "Release Method",
       "SurveyType",
       "surveyType",
       "Geartype",
@@ -295,7 +299,7 @@ export default function SubmitStep({
       setStage("validate");
       await delay(100);
       setStage("queue");
-      const result = await submitSurvey({
+      const result = await (release ? submitRelease : submitSurvey)({
         session: saved,
         submitter: {
           uid: profile.uid,
@@ -337,7 +341,7 @@ export default function SubmitStep({
   );
   const fileAction = (
     <>
-      <button type="button" className="submitSecondaryButton" onClick={exportSurvey}>Save Survey Locally</button>
+      <button type="button" className="submitSecondaryButton" onClick={exportSurvey}>Save {label} Locally</button>
       {fileMessage && <p role="status" className="submitAuditNote">{fileMessage}</p>}
     </>
   );
@@ -355,9 +359,9 @@ export default function SubmitStep({
         <section className="submitProgressCard">
           <div className="submitStateIcon uploading">⇧</div>
           <p className="submitKicker">Submit to DBA</p>
-          <h2>Preparing survey submission</h2>
+          <h2>Preparing {label.toLowerCase()} submission</h2>
           <p>
-            Keep this page open while NAIADD validates the survey and
+            Keep this page open while NAIADD validates the {label.toLowerCase()} and
             saves it locally and verifies delivery to Firestore when online.
           </p>
 
@@ -401,9 +405,9 @@ export default function SubmitStep({
         <section className="submitResultCard success">
           <div className="submitStateIcon">✓</div>
           <p className="submitKicker">{session.returnedSubmission ? "Correction Complete" : "Submission Complete"}</p>
-          <h2>{session.returnedSubmission ? "Corrected revision confirmed" : "Survey delivery confirmed"}</h2>
+          <h2>{session.returnedSubmission ? "Corrected revision confirmed" : label + " delivery confirmed"}</h2>
           <p>
-            The matching survey has been read back from NAIADD&apos;s secure Firestore submission system. Its latest DBA status is shown below.
+            The matching {label.toLowerCase()} has been read back from NAIADD&apos;s secure Firestore submission system. Its latest DBA status is shown below.
           </p>
 
           <div className="submitResultSummary">
@@ -420,7 +424,7 @@ export default function SubmitStep({
             {session.returnedSubmission && <ResultRow label="Revision" value={String(submission.metadata.revision ?? 1)} />}
             <ResultRow label="Waterbody" value={waterbody} />
             <ResultRow label="Site" value={siteName} />
-            <ResultRow label="Specimens" value={String(totalSpecimens)} />
+            <ResultRow label={release ? "Mussels Released" : "Specimens"} value={String(totalSpecimens)} />
             <ResultRow
               label="Species"
               value={String(speciesCount)}
@@ -452,7 +456,7 @@ export default function SubmitStep({
               className="submitPrimaryButton"
               onClick={() => onStartNewSurvey(true)}
             >
-              + Start New Survey
+              + Start New {label}
             </button>
 
             <button
@@ -460,12 +464,12 @@ export default function SubmitStep({
               className="submitSecondaryButton"
               onClick={onBack}
             >
-              View Survey Review
+              View {label} Review
             </button>
           </div>
 
           <p className="submitAuditNote">
-            Firestore returned the matching survey from the server. Starting a new survey removes the draft from the active list, not the permanent archives.
+            Firestore returned the matching {label.toLowerCase()} from the server. Starting a new survey removes the draft from the active list, not the permanent archives.
           </p>
           {backupNotice}
           {fileAction}
@@ -481,11 +485,11 @@ export default function SubmitStep({
           <div className="submitStateIcon">⌁</div>
           <p className="submitKicker">Local Submission Queue</p>
           <h2>Saved for delivery — not yet received by the DBA</h2>
-          <p>Your complete survey is saved locally. NAIADD will retry automatically in an online session with your account. The draft is retained.</p>
+          <p>Your complete {label.toLowerCase()} is saved locally. NAIADD will retry automatically in an online session with your account. The draft is retained.</p>
           {message && <div className="submitInlineMessage">{message}</div>}
-          <p className="submitAuditNote">Check Submission History for delivery progress. The queued survey is a frozen copy; edits to the draft do not change that copy.</p>
+          <p className="submitAuditNote">Check Submission History for delivery progress. The queued {label.toLowerCase()} is a frozen copy; edits to the draft do not change that copy.</p>
           <div className="submitResultActions">
-            <button type="button" className="submitPrimaryButton" onClick={() => onStartNewSurvey(false)}>+ Start New Survey</button>
+            <button type="button" className="submitPrimaryButton" onClick={() => onStartNewSurvey(false)}>+ Start New {label}</button>
             <button type="button" className="submitSecondaryButton" onClick={submitToDba}>Check / Retry Delivery</button>
             <button type="button" className="submitSecondaryButton" onClick={onBack}>Return to Review</button>
           </div>
@@ -570,10 +574,10 @@ export default function SubmitStep({
       <section className="submitHero">
         <div>
           <p className="submitKicker">Final Step</p>
-          <h2>Save or submit this survey</h2>
+          <h2>Save or submit this {label.toLowerCase()}</h2>
           <p>
             Everything has been reviewed. Choose whether to keep
-            working later or submit the completed survey to the DBA
+            working later or submit the completed {label.toLowerCase()} to the DBA
             queue.
           </p>
         </div>
@@ -607,11 +611,11 @@ export default function SubmitStep({
             mono
           />
           <SummaryItem
-            label="Survey Type"
+            label={release ? "Release Method" : "Survey Type"}
             value={surveyType}
           />
           <SummaryItem
-            label="Specimens"
+            label={release ? "Mussels Released" : "Specimens"}
             value={String(totalSpecimens)}
           />
           <SummaryItem
@@ -638,7 +642,7 @@ export default function SubmitStep({
           <p className="submitKicker">Keep Working Later</p>
           <h3>Save Draft</h3>
           <p>
-            Keep the entire survey on this device and return to it
+            Keep the entire {label.toLowerCase()} on this device and return to it
             without losing your place.
           </p>
 
@@ -663,19 +667,19 @@ export default function SubmitStep({
         <section className="submitChoiceCard">
           <div className="submitChoiceIcon">↓</div>
           <p className="submitKicker">Portable backup</p>
-          <h3>Save Survey Locally</h3>
-          <p>Download a single JSON file with the complete survey. Import it from the Review step to resume.</p>
+          <h3>Save {label} Locally</h3>
+          <p>Download a single JSON file with the complete {label.toLowerCase()}. Import it from the Review step to resume.</p>
           <ul>
             <li>Includes location, survey information, and specimen rows</li>
             <li>Works without the Offline Helper</li>
           </ul>
-          <button type="button" className="submitSecondaryAction" onClick={exportSurvey}>Save Survey Locally</button>
+          <button type="button" className="submitSecondaryAction" onClick={exportSurvey}>Save {label} Locally</button>
           {fileMessage && <p role="status">{fileMessage}</p>}
         </section>
 
         <section className="submitChoiceCard primary">
           <div className="submitChoiceIcon">⇧</div>
-          <p className="submitKicker">Completed Survey</p>
+          <p className="submitKicker">Completed {label} · {label} Database</p>
           <h3>{session.returnedSubmission ? "Resubmit to DBA" : "Submit to DBA"}</h3>
           <p>
             {session.returnedSubmission ? "Save the corrected revision and send it to the same DBA record. An online session is required; if unavailable, your correction remains saved as a draft." : "Validate the finished survey, save a permanent submission copy, and send it to the DBA. If offline, delivery resumes in an online session."}
@@ -693,7 +697,7 @@ export default function SubmitStep({
             disabled={screenState === "saving"}
             onClick={submitToDba}
           >
-            {session.returnedSubmission ? "Resubmit Survey" : "Submit Survey"}
+            {session.returnedSubmission ? "Resubmit " + label : "Submit " + label}
           </button>
         </section>
       </div>
@@ -701,7 +705,7 @@ export default function SubmitStep({
       <section className="submitSafetyNote">
         <span>◆</span>
         <div>
-          <strong>Your survey is automatically saved</strong>
+          <strong>Your {label.toLowerCase()} is automatically saved</strong>
           <p>
             Saved workflow sections stay in browser storage. The updated Offline Helper also maintains permanent workspace archives. Download a survey file for an independent copy.
           </p>

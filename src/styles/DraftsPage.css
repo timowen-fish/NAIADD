@@ -875,3 +875,18 @@
     gap: 10px 18px;
   }
 }
+
+/* Match the two Location chooser accents without obscuring status colors. */
+.draft-card-survey { --draft-kind-color:var(--vadma-accent-soft,#ffd29a); }
+.draft-card-release { --draft-kind-color:#efb9e4; }
+.draft-card.draft-card-survey,.draft-card.draft-card-release { border-color:color-mix(in srgb,var(--draft-kind-color) 30%,transparent); }
+.draft-card .draft-card-title h2,.draft-card .draft-card-title p,
+.draft-card .draft-card-identifiers strong,.draft-card .draft-card-identifiers span,
+.draft-card .draft-card-details strong,.draft-card .draft-card-details small,
+.draft-card .draft-progress-heading strong,.draft-card .draft-progress-heading span,
+.draft-card .draft-progress-heading b,.draft-card .draft-progress > small,
+.draft-card .draft-card-counts strong,.draft-card .draft-card-counts span,
+.draft-card > p { color:var(--draft-kind-color,var(--vadma-text,#f8fafc)); }
+.draft-card .draft-card-icon,.draft-card .draft-detail-icon { color:var(--draft-kind-color,var(--vadma-text,#f8fafc)); }
+.draft-card .draft-progress-track span { background:var(--draft-kind-color,var(--vadma-accent,#ff9f43)); }
+.draft-card .draft-primary-action { background:var(--draft-kind-color,var(--vadma-accent-soft,#ffd29a)); border-color:transparent; color:#17161b; }

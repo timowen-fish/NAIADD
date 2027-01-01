@@ -77,7 +77,7 @@ test("local and registered sites cannot override published coordinates",()=>{
   assert.equal(result.find(s=>s.SiteID==="S1").SiteName,"Current");
   assert.equal(result.find(s=>s.SiteID==="S1").DownstreamLat,37.5);
 });
-const draft=(uid,id)=>({ownerUid:uid,location:site(id)});
+const draft=(uid,id)=>({ownerUid:uid,specimenFormType:null,location:site(id)});
 const submission=(uid,id,status)=>({metadata:{ownerUid:uid,submissionId:id,status},processing:{businessStatus:status},payload:{location:site(id)}});
 const delivery=(uid,id,remote=null)=>({uid,id,submission:submission(uid,id,"Queued"),remoteSubmission:remote});
 test("draft and delivery overlays include only the signed-in owner",()=>{

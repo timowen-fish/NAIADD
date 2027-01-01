@@ -9,23 +9,16 @@ import {
 import "../../styles/MusselModal_Standard.css";
 
 import {
-  EDITOR_PAGE_SIZE, emptyMusselRow, fillMusselColumn, nextMussel, pageBounds, rowPage,
+  EDITOR_PAGE_SIZE, MUSSEL_GRID_FIELDS, MUSSEL_MEASUREMENT_FIELDS, MUSSEL_LEGACY_MEASUREMENT_FIELDS, visibleMusselFields, musselCellValue, emptyMusselRow, fillMusselColumn, nextMussel, pageBounds, rowPage,
   updateMusselField, retainMusselRows, incompleteRows,
   type MusselStandardRow, type MusselField,
 } from "../../services/musselEntryModel";
 export type { MusselStandardRow } from "../../services/musselEntryModel";
 
-type SpeciesRecord = {
-  BOVA?: string | number | null;
-  CommonName?: string | null;
-  ScientificName: string;
-};
-
-type DataEntryLists = {
-  Condition?: string[];
-  SexMaturity?: string[];
-  QualAbundance?: string[];
-};
+import { useEntryReferenceData } from "../../hooks/useEntryReferenceData";
+import { getReferenceList } from "../../services/referenceDataService";
+import { SPECIMEN_DETAIL_LABELS, MEASUREMENT_CLASSES, REPRODUCTION_OPTIONS, TAG_STATUS_OPTIONS, isDimensionField, hasMeasurementData, hasUnresolvedLegacyMeasurement, validateSpecimenDetails, unionChoices } from "../../services/specimenDetailsModel";
+import { SpeciesReferencePicker, MultiReferenceSelect } from "../../components/data-entry/ReferenceControls";
 
 type MusselModalStandardProps = {
   runNumber: number;
@@ -38,40 +31,38 @@ type MusselModalStandardProps = {
 };
 
 const FIELD_ORDER_STORAGE_KEY =
-  "naiadd_mussel_standard_field_order_v1";
+  "naiadd_mussel_standard_field_order_v2";
+const MEASUREMENTS_STORAGE_KEY = "naiadd_mussel_show_measurements_v1";
 const DESKTOP_ENTRY_STORAGE_KEY =
   "naiadd_mussel_standard_not_mobile_v1";
 
-const defaultFieldOrder: MusselField[] = [
-  "ScientificName",
-  "Quantity",
-  "Size",
-  "SexMaturity",
-  "Condition",
-  "QualAbundance",
-  "SpecimenNotes",
-];
+const defaultFieldOrder = MUSSEL_GRID_FIELDS;
 
 const fieldLabels: Record<MusselField, string> = {
   ScientificName: "Scientific Name",
   BOVA: "BOVA",
   Quantity: "Quantity",
-  Size: "Size",
+  Size: "Legacy size",
   SexMaturity: "Sex / Maturity",
   Condition: "Condition",
   QualAbundance: "Qualitative Abundance",
   SpecimenNotes: "Specimen Notes",
+  ...SPECIMEN_DETAIL_LABELS,
 };
 
 function fieldClassName(field: MusselField) {
   if (field === "ScientificName") return "musselScientificNameCol";
   if (field === "Quantity") return "musselQuantityCol";
-  if (field === "Size") return "musselSizeCol";
+  if (field === "Size" || isDimensionField(field)) return "musselSizeCol";
   if (field === "SexMaturity") return "musselSexMaturityCol";
   if (field === "Condition") return "musselConditionCol";
   if (field === "QualAbundance") return "musselQualAbundanceCol";
   if (field === "SpecimenNotes") return "musselNotesCol";
-  return undefined;
+  if (field === "BOVA") return "musselBovaCol";
+  if (field === "SpecimenSurveyScore") return "musselScoreCol";
+  if (field === "MeasurementNotes") return "musselNotesCol";
+  if (["SpecimenHabitat","SpecimenMethod","SpecimenReproduction","SpecimenIdentifiedBy","SpecimenStorageLocation"].includes(field)) return "musselMultiCol";
+  return "musselDetailCol";
 }
 
 const fallbackCondition = [
@@ -80,6 +71,7 @@ const fallbackCondition = [
   "Fresh Dead",
   "Decomposing",
   "Shell Only",
+  "Relic Shell",
 ];
 
 const fallbackSexMaturity = [
@@ -93,21 +85,9 @@ const fallbackSexMaturity = [
 
 const fallbackQualAbundance = [
   "",
-  "Rare",
-  "Uncommon",
-  "Common",
-  "Abundant",
+  "Present", "Few", "Rare", "Uncommon", "Common", "Abundant", "Very Abundant",
+  "Patchy Rare", "Patchy Uncommon", "Patchy Common", "Patchy Abundant", "Shell Only",
 ];
-
-function uniqueClean(values?: string[]) {
-  return Array.from(
-    new Set(
-      (Array.isArray(values) ? values : [])
-        .map((value) => String(value || "").trim())
-        .filter(Boolean),
-    ),
-  ).sort((a, b) => a.localeCompare(b));
-}
 
 function cleanNonNegativeInteger(value: string) {
   if (value === "") return null;
@@ -169,6 +149,17 @@ export default function MusselModalStandard({
   const [fillPreview, setFillPreview] = useState<{ source: number; target: number; field: MusselField } | null>(null);
   const bounds = pageBounds(rows.length, page, EDITOR_PAGE_SIZE);
   const partialCount = useMemo(() => incompleteRows(rows), [rows]);
+  const invalidDetails = useMemo(()=>rows.filter(row=>validateSpecimenDetails(row)!==null).length,[rows]);
+  const [showMeasurements,setShowMeasurements]=useState(()=>{
+    if(initialRows.some(hasMeasurementData))return true;
+    try{return localStorage.getItem(MEASUREMENTS_STORAGE_KEY)==="true";}catch{return false;}
+  });
+  // Exceptional old Size/type values remain accessible, even if dimensions
+  // are subsequently edited. Ordinary new rows use only named dimensions.
+  const [showLegacyMeasurements]=useState(()=>initialRows.some(hasUnresolvedLegacyMeasurement));
+  useEffect(()=>{
+    try{localStorage.setItem(MEASUREMENTS_STORAGE_KEY,String(showMeasurements));}catch{/* storage unavailable */}
+  },[showMeasurements]);
 
   function replaceRows(next: MusselStandardRow[]) {
     if (next === rowsRef.current) return;
@@ -195,8 +186,9 @@ export default function MusselModalStandard({
     };
   }, []);
 
-  const [species, setSpecies] = useState<SpeciesRecord[]>([]);
-  const [lists, setLists] = useState<DataEntryLists>({});
+  const reference = useEntryReferenceData();
+  const species = reference?.species ?? [];
+  const lists = reference?.generalLists;
   const [desktopEntryMode, setDesktopEntryMode] = useState(
     readSavedDesktopMode,
   );
@@ -204,6 +196,10 @@ export default function MusselModalStandard({
   const [fieldOrder, setFieldOrder] = useState<MusselField[]>(
     readSavedFieldOrder,
   );
+  const visibleFields = useMemo(()=>visibleMusselFields(fieldOrder,showMeasurements,showLegacyMeasurements),
+    [fieldOrder,showMeasurements,showLegacyMeasurements]);
+  const measurementFields = showMeasurements?[...MUSSEL_MEASUREMENT_FIELDS,...(showLegacyMeasurements?MUSSEL_LEGACY_MEASUREMENT_FIELDS:[])]:[];
+  const groupStart = Math.min(3,fieldOrder.length);
   const [pendingFocus, setPendingFocus] = useState<{
     rowIndex: number;
     field: MusselField;
@@ -233,70 +229,6 @@ export default function MusselModalStandard({
     }
   }, [fieldOrder]);
 
-  useEffect(() => {
-    let cancelled = false;
-
-    async function loadReferenceData() {
-      try {
-        const speciesResponse = await fetch("/data/species_list.json");
-        if (!speciesResponse.ok) {
-          throw new Error("Unable to load species_list.json");
-        }
-
-        const speciesData = (await speciesResponse.json()) as SpeciesRecord[];
-        if (!Array.isArray(speciesData)) {
-          throw new Error("Species data is not an array.");
-        }
-
-        const validSpecies = speciesData
-          .map((record) => ({
-            BOVA: record.BOVA ?? "",
-            CommonName: record.CommonName ?? "",
-            ScientificName: String(record.ScientificName || "").trim(),
-          }))
-          .filter((record) => record.ScientificName);
-
-        if (!cancelled) setSpecies(validSpecies);
-
-        try {
-          localStorage.setItem(
-            "naiadd_mollusk_species_v1",
-            JSON.stringify(validSpecies),
-          );
-        } catch {
-          // Ignore restricted storage.
-        }
-      } catch {
-        try {
-          const cached = localStorage.getItem(
-            "naiadd_mollusk_species_v1",
-          );
-          if (cached && !cancelled) {
-            const parsed = JSON.parse(cached);
-            if (Array.isArray(parsed)) setSpecies(parsed.filter((record): record is SpeciesRecord => typeof record?.ScientificName === "string"));
-          }
-        } catch {
-          // Custom scientific-name text remains available.
-        }
-      }
-
-      try {
-        const listResponse = await fetch("/data/data_entry_lists.json");
-        if (!listResponse.ok) return;
-
-        const listData = (await listResponse.json()) as DataEntryLists;
-        if (!cancelled) setLists(listData || {});
-      } catch {
-        // Fixed fallback options remain available.
-      }
-    }
-
-    void loadReferenceData();
-
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   useEffect(() => {
     if (tableShell.current) tableShell.current.scrollTop = 0;
@@ -311,25 +243,7 @@ export default function MusselModalStandard({
       element.scrollIntoView({ block: "nearest", inline: "nearest" });
       setPendingFocus(null);
     }
-  }, [pendingFocus, bounds.page, rows.length]);
-
-  const speciesByScientificName = useMemo(() => {
-    const lookup = new Map<string, SpeciesRecord>();
-
-    species.forEach((record) => {
-      lookup.set(record.ScientificName.toLowerCase(), record);
-    });
-
-    return lookup;
-  }, [species]);
-
-  const scientificNames = useMemo(
-    () =>
-      uniqueClean(
-        species.map((record) => record.ScientificName),
-      ),
-    [species],
-  );
+  }, [pendingFocus, bounds.page, rows.length, visibleFields]);
 
   function setFieldRef(rowIndex: number, field: MusselField) {
     return (element: HTMLElement | null) => {
@@ -339,24 +253,29 @@ export default function MusselModalStandard({
     };
   }
 
-  const conditionOptions = useMemo(() => ["", ...uniqueClean(lists.Condition?.length ? lists.Condition : fallbackCondition)], [lists.Condition]);
-  const sexOptions = useMemo(() => ["", ...uniqueClean(lists.SexMaturity?.length ? lists.SexMaturity : fallbackSexMaturity)], [lists.SexMaturity]);
-  const abundanceOptions = useMemo(() => ["", ...uniqueClean(lists.QualAbundance?.length ? lists.QualAbundance : fallbackQualAbundance)], [lists.QualAbundance]);
+  const {singleOptions,multiOptions} = useMemo(()=>{
+    const ref=(...keys:string[])=>getReferenceList(lists??{},keys);
+    const choices=(...values:(readonly string[])[])=>["",...unionChoices(...values)];
+    const singleOptions:Partial<Record<MusselField,string[]>>={
+      Condition:choices(ref("Condition"),fallbackCondition),
+      SexMaturity:choices(ref("SexMaturity"),fallbackSexMaturity),
+      QualAbundance:choices(ref("QualAbundance"),fallbackQualAbundance),
+      SpecimenTagged:choices(TAG_STATUS_OPTIONS),
+      MeasurementClass:choices(ref("MeasurementClass"),MEASUREMENT_CLASSES),
+    };
+    const multiOptions:Partial<Record<MusselField,string[]>>={
+      SpecimenHabitat:unionChoices(ref("HydrologicFeature"),ref("DominantSubstrate")),
+      SpecimenMethod:ref("SamplingMethod","Method"),
+      SpecimenReproduction:unionChoices(ref("Reproduction"),REPRODUCTION_OPTIONS),
+      SpecimenIdentifiedBy:ref("IdentifiedBy","Collectors"),
+      SpecimenStorageLocation:ref("StorageLocation"),
+    };
+    return {singleOptions,multiOptions};
+  },[lists]);
 
   function updateRow(rowIndex: number, field: MusselField, value: string | number | null) {
     if (savingRef.current) return;
-    const match = field === "ScientificName" && typeof value === "string"
-      ? speciesByScientificName.get(value.trim().toLowerCase()) : undefined;
-    replaceRows(updateMusselField(rowsRef.current, rowIndex, field, value,
-      match?.BOVA == null ? undefined : String(match.BOVA)));
-  }
-
-  function commitScientificName(rowIndex: number, value: string) {
-    const cleaned = value.trim();
-    const exact = speciesByScientificName.get(cleaned.toLowerCase())?.ScientificName;
-    if (exact) { updateRow(rowIndex, "ScientificName", exact); return; }
-    const startsWith = cleaned ? scientificNames.filter(name => name.toLowerCase().startsWith(cleaned.toLowerCase())) : [];
-    updateRow(rowIndex, "ScientificName", startsWith.length === 1 ? startsWith[0] : value);
+    replaceRows(updateMusselField(rowsRef.current, rowIndex, field, value));
   }
 
   function focusCell(rowIndex: number, field: MusselField) {
@@ -364,9 +283,9 @@ export default function MusselModalStandard({
     setPendingFocus({ rowIndex, field });
   }
 
-  function handleFieldKeyDown(event: ReactKeyboardEvent<HTMLInputElement | HTMLSelectElement>, rowIndex: number, field: MusselField) {
+  function handleFieldKeyDown(event: ReactKeyboardEvent<HTMLElement>, rowIndex: number, field: MusselField) {
     if (!desktopEntryMode || savingRef.current || !["Enter", "Tab"].includes(event.key)) return;
-    const column = fieldOrder.indexOf(field);
+    const column = visibleFields.indexOf(field);
     if (column < 0) return;
     // Allow Shift+Tab to leave the top-left cell rather than trapping keyboard focus.
     const backwards = event.shiftKey && event.key === "Tab";
@@ -374,10 +293,10 @@ export default function MusselModalStandard({
     event.preventDefault();
     let nextIndex = rowIndex;
     let nextField = column + (backwards ? -1 : 1);
-    if (nextField >= fieldOrder.length) { nextIndex++; nextField = 0; }
-    if (nextField < 0) { nextIndex--; nextField = fieldOrder.length - 1; }
+    if (nextField >= visibleFields.length) { nextIndex++; nextField = 0; }
+    if (nextField < 0) { nextIndex--; nextField = visibleFields.length - 1; }
     if (nextIndex >= rowsRef.current.length) replaceRows([...rowsRef.current, emptyMusselRow()]);
-    focusCell(nextIndex, fieldOrder[nextField]);
+    focusCell(nextIndex, visibleFields[nextField]);
   }
 
   function addMussel(repeat: boolean) {
@@ -479,23 +398,19 @@ export default function MusselModalStandard({
   ) {
     if (field === "ScientificName") {
       return (
-        <ScientificNameCell
+        <SpeciesReferencePicker
           inputRef={setFieldRef(rowIndex, field)}
           value={row.ScientificName}
-          scientificNames={scientificNames}
-          onChange={(value) =>
-            updateRow(rowIndex, "ScientificName", value)
-          }
-          onCommit={(value) =>
-            commitScientificName(rowIndex, value)
-          }
-          onKeyDown={(event) =>
-            handleFieldKeyDown(
-              event,
-              rowIndex,
-              "ScientificName",
-            )
-          }
+          species={species}
+          onSelect={(selected)=>{
+            if(savingRef.current)return;
+            const bova=selected?.BOVA==null?undefined:String(selected.BOVA);
+            const next=updateMusselField(rowsRef.current,rowIndex,"ScientificName",selected?.ScientificName??"",bova);
+            // Explicitly choosing a table entry resolves duplicate scientific
+            // names by the selected code; unedited legacy rows stay intact.
+            replaceRows(bova?updateMusselField(next,rowIndex,"BOVA",bova):next);
+          }}
+          onKeyDown={(event)=>handleFieldKeyDown(event,rowIndex,"ScientificName")}
         />
       );
     }
@@ -523,59 +438,28 @@ export default function MusselModalStandard({
       );
     }
 
-    if (field === "Condition") {
-      return (
-        <SelectCell
-          inputRef={setFieldRef(rowIndex, field)}
-          value={row.Condition}
-          options={conditionOptions}
-          onChange={(value) =>
-            updateRow(rowIndex, field, value)
-          }
-          onKeyDown={(event) =>
-            handleFieldKeyDown(event, rowIndex, field)
-          }
-        />
-      );
-    }
+    const multi=multiOptions[field];
+    if(multi) return <MultiReferenceSelect compact label={fieldLabels[field]} options={multi}
+      value={String(row[field]??"")} allowCustom disabled={saving}
+      triggerRef={setFieldRef(rowIndex,field)} onChange={value=>updateRow(rowIndex,field,value)}
+      onKeyDown={event=>handleFieldKeyDown(event,rowIndex,field)}/>;
+    const single=singleOptions[field];
+    if(single) return <SelectCell inputRef={setFieldRef(rowIndex,field)}
+      value={String(row[field]??"")} options={single}
+      onChange={value=>updateRow(rowIndex,field,value)} onKeyDown={event=>handleFieldKeyDown(event,rowIndex,field)}/>;
 
-    if (field === "SexMaturity") {
-      return (
-        <SelectCell
-          inputRef={setFieldRef(rowIndex, field)}
-          value={row.SexMaturity}
-          options={sexOptions}
-          onChange={(value) =>
-            updateRow(rowIndex, field, value)
-          }
-          onKeyDown={(event) =>
-            handleFieldKeyDown(event, rowIndex, field)
-          }
-        />
-      );
-    }
-
-    if (field === "QualAbundance") {
-      return (
-        <SelectCell
-          inputRef={setFieldRef(rowIndex, field)}
-          value={row.QualAbundance}
-          options={abundanceOptions}
-          onChange={(value) =>
-            updateRow(rowIndex, field, value)
-          }
-          onKeyDown={(event) =>
-            handleFieldKeyDown(event, rowIndex, field)
-          }
-        />
-      );
-    }
-
+    const legacyField=MUSSEL_LEGACY_MEASUREMENT_FIELDS.includes(field);
+    const unresolvedLegacy=legacyField&&hasUnresolvedLegacyMeasurement(row);
     return (
       <input
         ref={setFieldRef(rowIndex, field)}
-        value={String(row[field] ?? "")}
-        readOnly={field === "BOVA"}
+        value={legacyField&&!unresolvedLegacy?"":String(musselCellValue(row,field) ?? "")}
+        inputMode={isDimensionField(field)?"decimal":undefined}
+        aria-invalid={isDimensionField(field)&&!!String(row[field]??"").trim()&&(!Number.isFinite(Number(row[field]))||Number(row[field])<0)}
+        type={field === "SpecimenSurveyScore" ? "number" : "text"}
+        step={field === "SpecimenSurveyScore" ? "any" : undefined}
+        aria-label={fieldLabels[field]}
+        readOnly={field === "BOVA" || (legacyField&&!unresolvedLegacy)}
         className={field === "BOVA" ? "locked" : undefined}
         onKeyDown={(event) =>
           handleFieldKeyDown(event, rowIndex, field)
@@ -590,99 +474,7 @@ export default function MusselModalStandard({
   return (
     <div className="musselModalOverlay">
       <section className="musselModal" role="dialog" aria-modal="true" aria-label="Mussel entry">
-        <style>{`
-          .musselTableShell {
-            overflow-x: auto;
-          }
 
-          .musselModalTable {
-            width: max-content !important;
-            min-width: 1320px !important;
-            table-layout: auto !important;
-          }
-
-          .musselModalTable th.musselScientificNameCol,
-          .musselModalTable td.musselScientificNameCol {
-            min-width: 360px !important;
-            width: 360px !important;
-            max-width: 360px !important;
-          }
-
-          .musselModalTable th.musselQuantityCol,
-          .musselModalTable td.musselQuantityCol {
-            min-width: 78px;
-            width: 78px;
-          }
-
-          .musselModalTable th.musselSizeCol,
-          .musselModalTable td.musselSizeCol {
-            min-width: 100px;
-            width: 100px;
-          }
-
-          .musselModalTable th.musselSexMaturityCol,
-          .musselModalTable td.musselSexMaturityCol {
-            min-width: 145px;
-            width: 145px;
-          }
-
-          .musselModalTable th.musselConditionCol,
-          .musselModalTable td.musselConditionCol {
-            min-width: 140px;
-            width: 140px;
-          }
-
-          .musselModalTable th.musselQualAbundanceCol,
-          .musselModalTable td.musselQualAbundanceCol {
-            min-width: 165px;
-            width: 165px;
-          }
-
-          .musselModalTable th.musselNotesCol,
-          .musselModalTable td.musselNotesCol {
-            min-width: 240px;
-          }
-
-          .musselScientificNameInput {
-            display: block;
-            width: 100% !important;
-            min-width: 320px !important;
-            max-width: none !important;
-            box-sizing: border-box;
-            font-style: italic;
-          }
-
-          .musselSpeciesPickListCell {
-            position: relative;
-            width: 100%;
-            min-width: 320px;
-          }
-
-          .musselSpeciesPickListDropdown {
-            left: 0 !important;
-            right: auto !important;
-            width: 360px !important;
-            min-width: 360px !important;
-            max-width: 360px !important;
-          }
-
-          .musselSpeciesPickListOption {
-            width: 100%;
-          }
-
-          .musselSpeciesPickListOption span {
-            display: block;
-            min-width: 0;
-            overflow: visible;
-            white-space: normal;
-            text-overflow: clip;
-            word-break: normal;
-          }
-
-          .musselSpeciesPickListHeader {
-            white-space: normal;
-          }
-        `}</style>
 
         <header className="musselModalHeader">
           <div>
@@ -693,8 +485,7 @@ export default function MusselModalStandard({
               Mussels for {groupLabel} {runNumber} · {passLabel} {passNumber}
             </h2>
             <p>
-              Select the scientific name and enter the NAIADD
-              specimen fields for each mussel observation.
+              Select a species and enter specimen values directly in its row. Scroll horizontally to additional fields; reorder columns to suit your workflow.
             </p>
           </div>
 
@@ -746,6 +537,11 @@ export default function MusselModalStandard({
               <strong>Reorder Fields</strong>
               <small>Saved preference</small>
             </span>
+          </button>
+          <button type="button" className={showMeasurements?"toggleTile active":"toggleTile"} aria-pressed={showMeasurements}
+            disabled={saving} onClick={()=>setShowMeasurements(value=>!value)}>
+            <span className="toggleTileIcon" aria-hidden="true">↔</span>
+            <span><strong>Measurements</strong><small>{showMeasurements?"Hide measurement columns":"Show measurement columns"}</small></span>
           </button>
         </div>
 
@@ -812,19 +608,21 @@ export default function MusselModalStandard({
           }} /></label>
           <button type="button" className="musselSecondaryButton" disabled={saving || !Number.isInteger(Number(jumpRow)) || Number(jumpRow) < 1 || Number(jumpRow) > rows.length} onClick={() => focusCell(Number(jumpRow) - 1, fieldOrder[0])}>Go</button>
         </div>
+        {showMeasurements&&<div className="musselMeasurementHint">Enter one row per measured individual. All four dimensions are independent (mm).
+          {showLegacyMeasurements&&" Legacy size/type values are retained in their own columns when unclassified or conflicting."}</div>}
         <div className="musselTableShell" ref={tableShell} aria-busy={saving}>
           <table className="musselModalTable">
             <thead>
               <tr>
-                <th className="rowNumberCol">#</th>
-                {fieldOrder.map((field) => (
-                  <th key={field} className={fieldClassName(field)}>
-                    {fieldLabels[field]}
-                  </th>
-                ))}
+                <th className="rowNumberCol" rowSpan={showMeasurements?2:1}>#</th>
+                {fieldOrder.slice(0,groupStart).map(field=><th key={field} rowSpan={showMeasurements?2:1} className={fieldClassName(field)}>{fieldLabels[field]}</th>)}
+                {showMeasurements&&<th scope="colgroup" colSpan={measurementFields.length} className="musselMeasurementGroup">Measurements</th>}
+                {fieldOrder.slice(groupStart).map(field=><th key={field} rowSpan={showMeasurements?2:1} className={fieldClassName(field)}>{fieldLabels[field]}</th>)}
               </tr>
+              {showMeasurements&&<tr className="musselMeasurementSubhead">
+                {measurementFields.map(field=><th key={field} scope="col" className={fieldClassName(field)}>{fieldLabels[field]}</th>)}
+              </tr>}
             </thead>
-
             <tbody>
               {rows.slice(bounds.start, bounds.end).map((row, offset) => {
                 const rowIndex = bounds.start + offset;
@@ -832,11 +630,11 @@ export default function MusselModalStandard({
                   <td className="rowNumberCol">
                     {rowIndex + 1}
                   </td>
-                  {fieldOrder.map((field) => (
+                  {visibleFields.map((field) => (
                     <td key={field} data-mussel-row={rowIndex} data-mussel-field={field}
-                      className={`${fieldClassName(field) ?? ""} musselFillCell${fillPreview?.field === field && rowIndex >= fillPreview.source && rowIndex <= fillPreview.target ? " musselFillPreview" : ""}`}>
+                      className={`${fieldClassName(field) ?? ""} musselFillCell${measurementFields.includes(field)?" musselMeasurementCell":""}${fillPreview?.field === field && rowIndex >= fillPreview.source && rowIndex <= fillPreview.target ? " musselFillPreview" : ""}`}>
                       {renderCell(row, rowIndex, field)}
-                      {field !== "BOVA" && row[field] !== null && String(row[field]).trim() !== "" && rowIndex < rows.length - 1 && (
+                      {field !== "BOVA" && !MUSSEL_LEGACY_MEASUREMENT_FIELDS.includes(field) && String(musselCellValue(row,field) ?? "").trim() !== "" && rowIndex < rows.length - 1 && (
                         <button type="button" className="musselFillGrip" title="Drag down this column or click to fill through a row number"
                           aria-label={`Fill ${fieldLabels[field]} down from row ${rowIndex + 1}`}
                           onPointerDown={event => startFill(event, rowIndex, field)}
@@ -855,6 +653,7 @@ export default function MusselModalStandard({
           </table>
         </div>
 
+        {invalidDetails>0&&<p className="musselEntryWarning" role="status">{invalidDetails} row(s) have an invalid numeric measurement or survey score. Draft values are retained; correct them before submission.</p>}
         {saveError && <p className="musselEntryError" role="alert">{saveError}</p>}
         {partialCount > 0 && <p className="musselEntryWarning" role="status">{partialCount} partially entered row(s) without a scientific name. Saved drafts retain these rows, but complete them before submission.</p>}
         <footer className="musselModalActions">
@@ -915,148 +714,6 @@ export default function MusselModalStandard({
           </div>
         </footer>
       </section>
-    </div>
-  );
-}
-
-function ScientificNameCell({
-  value,
-  scientificNames,
-  onChange,
-  onCommit,
-  onKeyDown,
-  inputRef,
-}: {
-  value: string;
-  scientificNames: string[];
-  onChange: (value: string) => void;
-  onCommit: (value: string) => void;
-  onKeyDown?: React.KeyboardEventHandler<HTMLInputElement>;
-  inputRef?: (element: HTMLInputElement | null) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [highlightedIndex, setHighlightedIndex] =
-    useState(0);
-  const search = value.trim().toLowerCase();
-
-  const matches = useMemo(() => {
-    if (!open || search.length < 2) return [];
-
-    const startsWith = scientificNames.filter((name) =>
-      name.toLowerCase().startsWith(search),
-    );
-    const contains = scientificNames.filter((name) => {
-      const normalized = name.toLowerCase();
-      return (
-        normalized.includes(search) &&
-        !normalized.startsWith(search)
-      );
-    });
-
-    return [...startsWith, ...contains].slice(0, 12);
-  }, [open, search, scientificNames]);
-
-  function selectName(name: string) {
-    onCommit(name);
-    setOpen(false);
-    setHighlightedIndex(0);
-  }
-
-  return (
-    <div className="musselSpeciesPickListCell">
-      <input
-        ref={inputRef}
-        className="musselScientificNameInput"
-        value={value}
-        placeholder="Type scientific name..."
-        autoComplete="off"
-        onFocus={() => setOpen(true)}
-        onChange={(event) => {
-          setOpen(true);
-          setHighlightedIndex(0);
-          onChange(event.target.value);
-        }}
-        onBlur={(event) => {
-          setOpen(false);
-          onCommit(event.target.value);
-        }}
-        onKeyDown={(event) => {
-          if (
-            open &&
-            matches.length > 0 &&
-            event.key === "ArrowDown"
-          ) {
-            event.preventDefault();
-            setHighlightedIndex((current) =>
-              Math.min(current + 1, matches.length - 1),
-            );
-            return;
-          }
-
-          if (
-            open &&
-            matches.length > 0 &&
-            event.key === "ArrowUp"
-          ) {
-            event.preventDefault();
-            setHighlightedIndex((current) =>
-              Math.max(current - 1, 0),
-            );
-            return;
-          }
-
-          if (
-            open &&
-            matches.length > 0 &&
-            event.key === "Enter"
-          ) {
-            event.preventDefault();
-            selectName(
-              matches[highlightedIndex] || matches[0],
-            );
-            return;
-          }
-
-          onKeyDown?.(event);
-        }}
-      />
-
-      {open && search.length >= 2 && (
-        <div className="musselSpeciesPickListDropdown">
-          {matches.length > 0 ? (
-            <>
-              <div className="musselSpeciesPickListHeader">
-                Matching mollusk scientific names
-              </div>
-              {matches.map((name, index) => (
-                <button
-                  key={name}
-                  type="button"
-                  className={
-                    index === highlightedIndex
-                      ? "musselSpeciesPickListOption active"
-                      : "musselSpeciesPickListOption"
-                  }
-                  onMouseDown={(event) => {
-                    event.preventDefault();
-                    selectName(name);
-                  }}
-                >
-                  <span>
-                    <em>{name}</em>
-                  </span>
-                  <small>Select</small>
-                </button>
-              ))}
-            </>
-          ) : (
-            <div className="musselSpeciesPickListEmpty">
-              No matching scientific name. Custom text is
-              still allowed.
-            </div>
-          )}
-        </div>
-      )}
     </div>
   );
 }

@@ -1,4 +1,7 @@
 import type { LocationRecord } from "../types/location";
+import { historicalReleaseSites, recordKindOf, validRecordKind } from "./releaseEntryModel.ts";
+import { submissionKind } from "./submissionRoute.ts";
+import type { RecordKind } from "../types/surveySession";
 export const SNAPSHOT_SITE_COLUMNS = [
   "SiteID",
   "SiteID_AccessDB",
@@ -126,17 +129,20 @@ function getNumber(
   return asNumber(getValue(row, keys));
 }
 
-function isVirginiaCoordinate(
+function isSiteCoordinate(
   latitude: number,
   longitude: number,
 ): boolean {
   return (
     Number.isFinite(latitude) &&
     Number.isFinite(longitude) &&
-    latitude >= 36.4 &&
-    latitude <= 39.6 &&
-    longitude >= -83.8 &&
-    longitude <= -75.0
+    // The NAIADD map defaults to Virginia; that is not a data-entry limit.
+    // Retain the existing release workflow's rejection of zero placeholders.
+    latitude !== 0 && longitude !== 0 &&
+    latitude >= -90 &&
+    latitude <= 90 &&
+    longitude >= -180 &&
+    longitude <= 180
   );
 }
 
@@ -232,7 +238,7 @@ export function normalizeLocationRecord(
     "x",
   ]);
 
-  if (!isVirginiaCoordinate(downstreamLat, downstreamLong)) {
+  if (!isSiteCoordinate(downstreamLat, downstreamLong)) {
     return null;
   }
 
@@ -287,6 +293,27 @@ export function normalizeLocationRecord(
     RoadNumber: getString(raw, ["RoadNumber"]),
     createdBy: getString(raw, ["createdBy"]),
   };
+}
+
+/**
+ * Canonical JSON-safe location for the owner-scoped draft. Never performs
+ * database I/O. Keep the entry mode so returning to Location reopens the
+ * correct editor.
+ */
+export function prepareDraftLocation(site: LocationRecord): LocationRecord {
+  if (!asString(site.SiteID) || !asString(site.SiteName))
+    throw new Error("Site ID and Site Name are required.");
+  const mode = site.EntryMode === "new" ? "new" : "existing";
+  if (mode === "new" && !asString(site.Waterbody))
+    throw new Error("Waterbody is required.");
+  if (!isSiteCoordinate(asNumber(site.DownstreamLat), asNumber(site.DownstreamLong)))
+    throw new Error("Valid downstream decimal-degree latitude and longitude are required (no missing or zero placeholder values).");
+  if (mode === "new" && (asString(site.UpstreamLat) !== "" || asString(site.UpstreamLong) !== "") &&
+      !isSiteCoordinate(asNumber(site.UpstreamLat), asNumber(site.UpstreamLong)))
+    throw new Error("Enter both valid upstream coordinates, or leave both blank.");
+  const normalized = normalizeLocationRecord(site as unknown as SnapshotRow, asString(site.SiteID));
+  if (!normalized) throw new Error("The location could not be validated.");
+  return { ...normalized, EntryMode: mode };
 }
 
 function mergeLocationFields(
@@ -362,6 +389,20 @@ export function snapshotRowsToSites(
   return Array.from(sitesById.values());
 }
 
+// Release sites use raw hosted rows, not a species lookup or a map's
+// taxonomic filters. Keep the historical synthetic IDs for existing drafts.
+export function releaseRowsToSites(rows: SnapshotRow[]): LocationRecord[] {
+  return historicalReleaseSites(rows.map(raw => ({
+    raw,
+    latitude:getNumber(raw,["ReleaseLatitude","Release_Latitude","Release Latitude - DS Limit","LatitudeDD","DownstreamLat","Latitude"]),
+    longitude:getNumber(raw,["ReleaseLongitude","Release_Longitude","Release Longitude - DS Limit","LongitudeDD","DownstreamLong","Longitude"]),
+  })));
+}
+export function registeredSitesForKind(rows: SnapshotRow[], kind: RecordKind): LocationRecord[] {
+  // Untagged registrations predate release entry and belong to Survey.
+  return snapshotRowsToSites(rows.filter(row=>kind==="release" ? row.recordKind==="release" : row.recordKind===undefined || row.recordKind==="survey"));
+}
+
 export function mergeSites(
   snapshotSites: LocationRecord[],
   firestoreSites: LocationRecord[],
@@ -400,23 +441,26 @@ import type { SurveySubmission } from "../types/submission";
 import type { DeliveryRecord } from "./submissionDeliveryModel";
 export type PrivateSite = LocationRecord & {DraftSource: "draft"|"pending"};
 // Rebuilt for the signed-in user, never written to the shared site index.
-export function collectPrivateSites(uid: string, drafts: SurveySession[], deliveries: DeliveryRecord[], history: SurveySubmission[]): PrivateSite[] {
+export function collectPrivateSites(uid: string, drafts: SurveySession[], deliveries: DeliveryRecord[], history: SurveySubmission[], kind: RecordKind = "survey"): PrivateSite[] {
   const result:PrivateSite[]=[];
   const add=(value:LocationRecord|null|undefined,source:PrivateSite["DraftSource"])=>{
     if(!value)return;
     const site=normalizeLocationRecord(value as unknown as SnapshotRow,value.SiteID);
     if(site) result.push({...site,DraftSource:source});
   };
-  const records=history.filter(r=>r.metadata.ownerUid===uid);
+  const matches=(r:SurveySubmission)=>{
+    try{return submissionKind(r)===kind;}catch{return false;}
+  };
+  const records=history.filter(r=>r.metadata.ownerUid===uid && matches(r));
   const known=new Map(records.map(r=>[r.metadata.submissionId,r]));
   const pending=(r:SurveySubmission)=>["Queued","Approved"].includes(r.processing?.businessStatus??r.metadata.status??"");
   for(const r of records)if(pending(r))add(r.payload.location,"pending");
   for(const d of deliveries){
-    if(d.uid!==uid||d.submission.metadata.ownerUid!==uid)continue;
+    if(d.uid!==uid||d.submission.metadata.ownerUid!==uid||!matches(d.submission))continue;
     const remote=known.get(d.id)??d.remoteSubmission;
-    if(remote&&!pending(remote))continue;
+    if(remote&&(!matches(remote)||!pending(remote)))continue;
     add(d.submission.payload.location,"pending");
   }
-  for(const draft of drafts)if(draft.ownerUid===uid)add(draft.location,"draft");
+  for(const draft of drafts)if(draft.ownerUid===uid && validRecordKind(draft) && recordKindOf(draft)===kind)add(draft.location,"draft");
   return result;
 }

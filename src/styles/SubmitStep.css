@@ -625,3 +625,30 @@
 .submitFailureDialog p { color: #162436; margin: 0 0 12px; }
 .submitFailureDialog .submitFailureDetail { overflow-wrap: anywhere; white-space: pre-wrap; }
 .submitFailureDialog .submitSecondaryButton { background: #f0f4f8; color: #162436; border: 1px solid #aeb8c3; }
+
+/* Phase 09D - Submission progress contrast */
+.submitStageList > div {
+  color: var(--vadma-text, #f8fafc);
+  background: color-mix(in srgb, var(--vadma-text, #f8fafc) 6%, transparent);
+  border: 1px solid var(--vadma-border, rgba(255,255,255,0.14));
+}
+
+.submitStageList > div.complete {
+  color: var(--vadma-text, #f8fafc);
+  background: rgba(34,197,94,0.10);
+  border-color: rgba(34,197,94,0.24);
+}
+
+.submitStageList > div.complete span {
+  color: #66d9a5;
+  background: rgba(34,197,94,0.16);
+}
+
+.submitStageList > div.active {
+  color: var(--vadma-text, #f8fafc);
+  background: color-mix(in srgb, var(--vadma-accent, #ff9f43) 12%, transparent);
+}
+
+[data-vadma-theme="bureaucrat"] .submitStageList > div.complete span {
+  color: #166534;
+}

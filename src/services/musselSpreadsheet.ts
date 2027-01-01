@@ -1,9 +1,15 @@
 import { MAX_IMPORT_ROWS, type MusselObservationTable } from "./musselEntryModel.ts";
 
+import { SPECIMEN_DETAIL_FIELDS, DIMENSION_FIELDS, dimensionEdit, extractSpecimenDetails, validateSpecimenDetails } from "./specimenDetailsModel.ts";
+
 export const IMPORT_HEADERS = [
   "RunN", "CustomRunName", "SamplePass", "RunEffort", "ScientificName", "BOVA", "Quantity", "Size",
   "SexMaturity", "Condition", "QualAbundance", "SpecimenNotes", "SiteID", "Run_Number",
+  ...SPECIMEN_DETAIL_FIELDS,
 ] as const;
+// Keep the older headers readable forever, but do not ask users to fill
+// fields retired from current entry or the old either/or Size/type pair.
+export const TEMPLATE_HEADERS=IMPORT_HEADERS.filter(key=>!["SpecimenTaxa","Size","MeasurementType"].includes(key));
 type Header = typeof IMPORT_HEADERS[number];
 const normalize = (value: unknown) => String(value ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
 const headers = new Map<string, Header>(IMPORT_HEADERS.map(h => [normalize(h), h]));
@@ -11,6 +17,7 @@ headers.set("samplegroup", "CustomRunName");
 headers.set("pass", "SamplePass");
 headers.set("replicate", "SamplePass");
 headers.set("qualitativeabundance", "QualAbundance");
+for(const field of DIMENSION_FIELDS)headers.set(normalize(field+"mm"),field);
 const text = (value: unknown) => String(value ?? "");
 const trimmed = (value: unknown) => text(value).trim();
 
@@ -147,14 +154,21 @@ export function parseMusselSpreadsheet(matrix: unknown[][], siteID?: string): Sp
     if (!trimmed(values.Quantity)) fail("Quantity is required (use 0 only for No Specimen).");
     const quantity = Number(values.Quantity);
     if (!Number.isSafeInteger(quantity) || (sentinel ? quantity !== 0 : quantity <= 0)) fail("Quantity must be a positive whole number, or 0 for No Specimen.");
+    const details = extractSpecimenDetails(values);
+    const detailProblem = validateSpecimenDetails(details);
+    if (detailProblem) fail(detailProblem);
+    if (sentinel && Object.values(details).some(v=>v.trim())) fail("No Specimen rows cannot contain specimen details.");
     const importedSite = trimmed(values.SiteID);
     if (importedSite && siteID && importedSite !== siteID) fail(`SiteID ${importedSite} does not match the active survey site ${siteID}.`);
+    const legacyMirror = details.TotalLength?.trim()&&!trimmed(values.Size)&&!trimmed(details.MeasurementType)
+      ? dimensionEdit({}, "TotalLength", details.TotalLength) : {};
     result.push({
       SiteID: siteID || importedSite || undefined, CustomRunName: name, RunN: group, Run_Number: group,
       RunEffort: effort, SamplePass: pass, ScientificName: sentinel ? "No Specimen" : scientific,
       BOVA: trimmed(values.BOVA), Quantity: quantity, Size: text(values.Size),
       SexMaturity: text(values.SexMaturity), Condition: text(values.Condition),
       QualAbundance: text(values.QualAbundance), SpecimenNotes: text(values.SpecimenNotes),
+      ...details, ...legacyMirror,
     });
   }
   if (!result.length) throw new Error("No specimen rows were found after the headers.");

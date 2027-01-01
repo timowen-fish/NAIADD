@@ -110,7 +110,7 @@ export default function ReturnedForEditsPage({ profile }: { profile: UserProfile
             return (
               <article key={record.metadata.submissionId} className="submission-history-card">
                 <div className="submission-history-card-top">
-                  <div><p className="submission-history-card-eyebrow">Returned {displayDate(record.processing?.returnedAt ?? record.metadata.returnedAt)}</p>
+                  <div><p className="submission-history-card-eyebrow">{record.metadata.recordKind === "release" ? "Release Data" : "Survey Data"} · Returned {displayDate(record.processing?.returnedAt ?? record.metadata.returnedAt)}</p>
                     <h2>{location?.Waterbody || "Waterbody not entered"}</h2><span>{location?.SiteName || "Site not entered"}</span></div>
                   <span className="submission-status returned">Needs Changes</span>
                 </div>

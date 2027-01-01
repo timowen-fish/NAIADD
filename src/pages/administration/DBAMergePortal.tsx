@@ -1,3 +1,4 @@
+import type { RecordKind } from "../../types/surveySession";
 import { refreshPublishedDataAfterPublication } from "../../services/snapshotService";
 import {
   useEffect,
@@ -26,6 +27,7 @@ import {
   type PublishSelectedSubmissionsResult,
 } from "../../services/publishedDeltaService";
 import { canReturnForEdits, submissionRevision } from "../../services/returnedSubmissionModel";
+import { SingleReferenceSelect } from "../../components/data-entry/ReferenceControls";
 import "./DBAMergePortal.css";
 
 type Props = {
@@ -35,6 +37,11 @@ type Props = {
 
 type AnyRecord = Record<string, unknown>;
 type StatusFilter = "All" | SubmissionStatus;
+
+const databaseOptions: readonly { value: RecordKind; label: string }[] = [
+  { value: "survey", label: "Survey Database" },
+  { value: "release", label: "Release Database" },
+];
 
 const statusOptions: StatusFilter[] = [
   "Queued",
@@ -163,7 +170,7 @@ function queueSummary(record: SubmissionQueueRecord) {
   const realSpecimens = specimens.filter((row) => {
     const scientificName = display(
       firstValue(row, [
-        "ScientificName",
+        "ScientificName", "Scientific Name",
         "scientificName",
       ]),
       "",
@@ -178,7 +185,7 @@ function queueSummary(record: SubmissionQueueRecord) {
   const specimenCount = realSpecimens.reduce(
     (sum, row) =>
       sum +
-      (numeric(firstValue(row, ["Quantity", "quantity"])) ?? 1),
+      (numeric(firstValue(row, ["Quantity", "quantity", "Release Count"])) ?? 1),
     0,
   );
 
@@ -187,7 +194,7 @@ function queueSummary(record: SubmissionQueueRecord) {
       .map((row) =>
         display(
           firstValue(row, [
-            "ScientificName",
+            "ScientificName", "Scientific Name",
             "scientificName",
           ]),
           "",
@@ -212,7 +219,7 @@ function queueSummary(record: SubmissionQueueRecord) {
     ),
     surveyDate: display(
       firstValue(survey, [
-        "Survey_Date",
+        "Survey_Date", "Release Date",
         "SurveyDate",
         "surveyDate",
         "Date",
@@ -221,7 +228,7 @@ function queueSummary(record: SubmissionQueueRecord) {
     surveyType: display(
       firstValue(survey, [
         "Survey_Type",
-        "SurveyType",
+        "SurveyType", "Release Method",
         "surveyType",
       ]),
     ),
@@ -256,6 +263,7 @@ export default function DBAMergePortal({
   profile,
   onBack,
 }: Props) {
+  const [kind, setKind] = useState<RecordKind>("survey");
   const [records, setRecords] = useState<
     SubmissionQueueRecord[]
   >([]);
@@ -296,13 +304,13 @@ export default function DBAMergePortal({
     const nextId = viewer ? nextOpenRecord?.documentId : undefined;
     setReturnBusy(true); setActionBusy(true); setReturnError(""); setMessage(""); setSuccessMessage("");
     try {
-      await returnSubmissionForEdits(record.documentId, reason, profile, submissionRevision(record.submission));
+      await returnSubmissionForEdits(record.documentId, reason, profile, submissionRevision(record.submission), kind);
       setReturnTarget(null);
       setSelectedIds(new Set());
       setSuccessMessage("Submission returned to its original submitter for edits.");
       if (viewer) setOpenRecord(null);
       try {
-        const loaded = await listSubmissionQueue();
+        const loaded = await listSubmissionQueue(Number.MAX_SAFE_INTEGER, kind);
         setRecords(loaded);
         if (nextId) setOpenRecord(loaded.find(item => item.documentId === nextId) ?? null);
       } catch (error) {
@@ -318,7 +326,7 @@ export default function DBAMergePortal({
     setSuccessMessage("");
 
     try {
-      const loaded = await listSubmissionQueue();
+      const loaded = await listSubmissionQueue(Number.MAX_SAFE_INTEGER, kind);
       setRecords(loaded);
 
       setSelectedIds(new Set()); // A refreshed record may have a different revision.
@@ -331,7 +339,7 @@ export default function DBAMergePortal({
 
   useEffect(() => {
     void loadQueue();
-  }, []);
+  }, [kind]);
 
   useEffect(() => {
     if (actionBusy || publishing || openRecord || loading || returnTarget || selectedIds.size) return;
@@ -341,7 +349,7 @@ export default function DBAMergePortal({
       if (refreshing || !navigator.onLine) return;
       refreshing = true;
       try {
-        const loaded = await listSubmissionQueue();
+        const loaded = await listSubmissionQueue(Number.MAX_SAFE_INTEGER, kind);
         if (!stopped) setRecords(loaded);
       } catch (error) {
         if (!stopped) setMessage("DBA queue refresh could not be verified: " + errorMessage(error));
@@ -357,7 +365,7 @@ export default function DBAMergePortal({
       window.removeEventListener("online", update);
       window.clearInterval(timer);
     };
-  }, [actionBusy, publishing, openRecord, loading, returnTarget, selectedIds.size]);
+  }, [actionBusy, publishing, openRecord, loading, returnTarget, selectedIds.size, kind]);
 
   const filteredRecords = useMemo(() => {
     const search = searchText.trim().toLowerCase();
@@ -423,6 +431,12 @@ export default function DBAMergePortal({
     [records, selectedIds],
   );
 
+  const selectedShownCount = filteredRecords.filter(record => selectedIds.has(record.documentId)).length;
+  const allSelectedApproved = selectedRecords.length > 0 &&
+    selectedRecords.every(record => submissionBusinessStatus(record.submission) === "Approved");
+  const hasQueuedSelection = selectedRecords.some(record => submissionBusinessStatus(record.submission) === "Queued");
+  const queueBusy = loading || actionBusy || publishing;
+
   const selectableFilteredRecords = useMemo(
     () =>
       filteredRecords.filter((record) => {
@@ -473,7 +487,7 @@ export default function DBAMergePortal({
   async function refreshAfterAction(
     success: string,
   ): Promise<void> {
-    const loaded = await listSubmissionQueue();
+    const loaded = await listSubmissionQueue(Number.MAX_SAFE_INTEGER, kind);
     setRecords(loaded);
     setSelectedIds(new Set());
     setOpenRecord(null);
@@ -507,7 +521,7 @@ export default function DBAMergePortal({
 
   async function handleApprove(record: SubmissionQueueRecord) {
     await runSingleAction(
-      () => approveSubmission(record.documentId, profile, submissionRevision(record.submission)),
+      () => approveSubmission(record.documentId, profile, submissionRevision(record.submission), kind),
       "Submission approved.",
     );
   }
@@ -520,7 +534,7 @@ export default function DBAMergePortal({
     if (reason === null) return;
 
     await runSingleAction(
-      () => rejectSubmission(record.documentId, reason, profile, submissionRevision(record.submission)),
+      () => rejectSubmission(record.documentId, reason, profile, submissionRevision(record.submission), kind),
       "Submission rejected.",
     );
   }
@@ -533,14 +547,14 @@ export default function DBAMergePortal({
     if (!confirmed) return;
 
     await runSingleAction(
-      () => archiveSubmission(record.documentId, profile, submissionRevision(record.submission)),
+      () => archiveSubmission(record.documentId, profile, submissionRevision(record.submission), kind),
       "Submission archived.",
     );
   }
 
   async function handleRetry(record: SubmissionQueueRecord) {
     await runSingleAction(
-      () => retrySubmission(record.documentId, profile, submissionRevision(record.submission)),
+      () => retrySubmission(record.documentId, profile, submissionRevision(record.submission), kind),
       "Submission processing retry requested.",
     );
   }
@@ -597,11 +611,11 @@ export default function DBAMergePortal({
     try {
       for (const record of eligible) {
         if (mode === "approve") {
-          await approveSubmission(record.documentId, profile, submissionRevision(record.submission));
+          await approveSubmission(record.documentId, profile, submissionRevision(record.submission), kind);
         } else if (mode === "reject") {
-          await rejectSubmission(record.documentId, reason, profile, submissionRevision(record.submission));
+          await rejectSubmission(record.documentId, reason, profile, submissionRevision(record.submission), kind);
         } else {
-          await archiveSubmission(record.documentId, profile, submissionRevision(record.submission));
+          await archiveSubmission(record.documentId, profile, submissionRevision(record.submission), kind);
         }
       }
 
@@ -637,7 +651,7 @@ export default function DBAMergePortal({
     try {
       await action();
 
-      const loaded = await listSubmissionQueue();
+      const loaded = await listSubmissionQueue(Number.MAX_SAFE_INTEGER, kind);
       setRecords(loaded);
       setSelectedIds(new Set());
       setSuccessMessage(success);
@@ -666,7 +680,7 @@ export default function DBAMergePortal({
 
     await runViewerAction(
       () =>
-        approveSubmission(openRecord.documentId, profile, submissionRevision(openRecord.submission)),
+        approveSubmission(openRecord.documentId, profile, submissionRevision(openRecord.submission), kind),
       "Submission approved.",
     );
   }
@@ -693,7 +707,7 @@ export default function DBAMergePortal({
           openRecord.documentId,
           trimmedReason,
           profile,
-          submissionRevision(openRecord.submission),
+          submissionRevision(openRecord.submission), kind,
         ),
       "Submission rejected.",
     );
@@ -710,7 +724,7 @@ export default function DBAMergePortal({
 
     await runViewerAction(
       () =>
-        archiveSubmission(openRecord.documentId, profile, submissionRevision(openRecord.submission)),
+        archiveSubmission(openRecord.documentId, profile, submissionRevision(openRecord.submission), kind),
       "Submission archived.",
     );
   }
@@ -719,7 +733,7 @@ export default function DBAMergePortal({
     if (!openRecord) return;
 
     await runViewerAction(
-      () => retrySubmission(openRecord.documentId, profile, submissionRevision(openRecord.submission)),
+      () => retrySubmission(openRecord.documentId, profile, submissionRevision(openRecord.submission), kind),
       "Submission processing retry requested.",
     );
   }
@@ -758,7 +772,7 @@ export default function DBAMergePortal({
     }
 
     const confirmed = window.confirm(
-      `Publish ${selectedRecords.length} approved submission${selectedRecords.length === 1 ? "" : "s"} to the active NAIADD dataset? This will create a published delta and mark the selected submissions as Merged.`,
+      `Publish ${selectedRecords.length} approved submission${selectedRecords.length === 1 ? "" : "s"} to the active ${kind === "release" ? "Release" : "Survey"} Database? This will create a published delta and mark the selected submissions as Merged.`,
     );
 
     if (!confirmed) return;
@@ -772,6 +786,7 @@ export default function DBAMergePortal({
         await publishSelectedSubmissions(
           selectedRecords,
           profile,
+          kind,
         );
 
       setSelectedIds(new Set());
@@ -786,7 +801,7 @@ export default function DBAMergePortal({
       } catch (error) {
         setMessage(`Publication succeeded, but local database refresh failed: ${error instanceof Error ? error.message : String(error)}. Do not publish again; use Sync Database.`);
       }
-      try { setRecords(await listSubmissionQueue()); }
+      try { setRecords(await listSubmissionQueue(Number.MAX_SAFE_INTEGER, kind)); }
       catch { setMessage(current=>current || "Publication succeeded. Queue refresh is pending."); }
     } catch (error) {
       setMessage(
@@ -800,60 +815,54 @@ export default function DBAMergePortal({
   }
 
   return (
-    <main className="dba-portal">
-      <button
-        type="button"
-        className="dba-back-button"
-        onClick={onBack}
-      >
+    <main className={"dba-portal dba-portal-" + kind}>
+      <button type="button" className="dba-back-button" onClick={onBack}>
         ← Back to Administration
       </button>
 
       <section className="dba-hero">
-        <div>
-          <p>NAIADD Administration</p>
+        <div className="dba-hero-title">
           <h1>DBA Merge Portal</h1>
-          <span>
-            Review, approve, return for edits, reject, archive, and publish Firestore
-            submissions to the active NAIADD dataset.
-          </span>
+          <span>Review and publish submissions.</span>
         </div>
 
-        <button
-          type="button"
-          className="dba-refresh-button"
-          onClick={() => void loadQueue()}
-          disabled={loading || actionBusy || publishing}
-        >
-          {loading ? "Refreshing…" : "Refresh Queue"}
-        </button>
+        <div className="dba-hero-controls">
+          <div className="dba-filter dba-database-filter">
+            <label htmlFor="dba-database-select">Database</label>
+            <SingleReferenceSelect<RecordKind>
+              inputId="dba-database-select"
+              label="Database"
+              value={kind}
+              options={databaseOptions}
+              disabled={queueBusy || !!openRecord || !!returnTarget}
+              onChange={nextKind => {
+                if (nextKind === kind) return;
+                setLoading(true);
+                setRecords([]);
+                setSelectedIds(new Set());
+                setKind(nextKind);
+              }}
+            />
+          </div>
+          <button type="button" className="dba-refresh-button"
+            onClick={() => void loadQueue()} disabled={queueBusy}>
+            {loading ? "Refreshing…" : "Refresh Queue"}
+          </button>
+        </div>
       </section>
 
-      <section className="dba-stat-grid">
-        <StatCard
-          label="Queued"
-          value={statusCounts.Queued}
-          detail="Awaiting DBA review"
-        />
-        <StatCard
-          label="Approved"
-          value={statusCounts.Approved}
-          detail="Ready for publication"
-        />
-        <StatCard label="Returned" value={statusCounts.Returned} detail="Awaiting submitter corrections" />
-        <StatCard
-          label="Merged"
-          value={statusCounts.Merged}
-          detail="Previously completed"
-        />
-        <StatCard
-          label="Total"
-          value={records.length}
-          detail="Firestore submissions"
-        />
+      <section className="dba-stat-grid" aria-label="Submission status counts">
+        {(["Queued", "Approved", "Returned", "Merged", "All"] as const).map(status => (
+          <button className="dba-stat-card" type="button" key={status}
+            aria-pressed={statusFilter === status}
+            onClick={() => setStatusFilter(status)} disabled={queueBusy}>
+            <span>{status === "All" ? "Total" : status}</span>
+            <strong>{status === "All" ? records.length : statusCounts[status]}</strong>
+          </button>
+        ))}
       </section>
 
-      <section className="dba-queue-card">
+      <section className="dba-queue-card" aria-label={kind === "release" ? "Release submission queue" : "Survey submission queue"}>
         <div className="dba-toolbar">
           <label className="dba-search">
             <span>Search submissions</span>
@@ -861,32 +870,24 @@ export default function DBAMergePortal({
               type="search"
               value={searchText}
               placeholder="Collection ID, waterbody, site, submitter…"
-              onChange={(event) =>
-                setSearchText(event.target.value)
-              }
+              onChange={event => setSearchText(event.target.value)}
             />
           </label>
 
-          <label className="dba-filter">
-            <span>Status</span>
-            <select
+          <div className="dba-filter">
+            <label htmlFor="dba-status-select">Status</label>
+            <SingleReferenceSelect<StatusFilter>
+              inputId="dba-status-select"
+              label="Status"
               value={statusFilter}
-              onChange={(event) =>
-                setStatusFilter(
-                  event.target.value as StatusFilter,
-                )
-              }
-            >
-              {statusOptions.map((status) => (
-                <option key={status} value={status}>
-                  {status}
-                  {status !== "All"
-                    ? ` (${statusCounts[status]})`
-                    : ` (${records.length})`}
-                </option>
-              ))}
-            </select>
-          </label>
+              options={statusOptions.map(status => ({
+                value: status,
+                label: status + " (" + (status === "All" ? records.length : statusCounts[status]) + ")",
+              }))}
+              onChange={setStatusFilter}
+              disabled={queueBusy}
+            />
+          </div>
         </div>
 
         <div className="dba-list-header">
@@ -897,8 +898,7 @@ export default function DBAMergePortal({
               onChange={toggleAllFiltered}
               disabled={
                 selectableFilteredRecords.length === 0 ||
-                publishing ||
-                actionBusy
+                queueBusy
               }
             />
             Select all shown
@@ -909,6 +909,27 @@ export default function DBAMergePortal({
             {filteredRecords.length === 1 ? "" : "s"} shown
           </span>
         </div>
+
+        {selectedRecords.length > 0 && (
+          <div className="dba-selection-toolbar" aria-label="Selected submission actions">
+            <div className="dba-selection-summary">
+              <strong aria-live="polite">{selectedRecords.length} selected{selectedShownCount !== selectedRecords.length ? " · " + (selectedRecords.length - selectedShownCount) + " outside filter" : ""}</strong>
+              <button type="button" className="dba-clear-selection" disabled={queueBusy}
+                onClick={() => setSelectedIds(new Set())}>Clear selection</button>
+            </div>
+            <div className="dba-bulk-actions">
+              <button type="button" className="secondary" disabled={queueBusy || !hasQueuedSelection}
+                onClick={() => void runBulkAction("approve")}>Approve Selected</button>
+              <button type="button" className="danger" disabled={queueBusy}
+                onClick={() => void runBulkAction("reject")}>Reject Selected</button>
+              <button type="button" className="secondary" disabled={queueBusy}
+                onClick={() => void runBulkAction("archive")}>Archive Selected</button>
+              <button type="button" disabled={queueBusy || !allSelectedApproved}
+                title={!allSelectedApproved ? "Approve all selected submissions before publishing." : undefined}
+                onClick={() => void handlePublishSelected()}>{publishing ? "Publishing…" : "Publish Approved"}</button>
+            </div>
+          </div>
+        )}
 
         {message && (
           <div className="dba-message error">{message}</div>
@@ -924,7 +945,7 @@ export default function DBAMergePortal({
           <div className="dba-empty-state">
             <span>↻</span>
             <h2>Loading submission queue</h2>
-            <p>Reading available surveys from Firestore.</p>
+            <p>Reading {kind === "release" ? "release" : "survey"} submissions from Firestore.</p>
           </div>
         ) : filteredRecords.length === 0 ? (
           <div className="dba-empty-state">
@@ -1061,7 +1082,7 @@ export default function DBAMergePortal({
                         mono
                       />
                       <Metadata
-                        label="Survey Date"
+                        label={kind === "release" ? "Release Date" : "Survey Date"}
                         value={formatDate(summary.surveyDate)}
                       />
                       <Metadata
@@ -1081,7 +1102,7 @@ export default function DBAMergePortal({
                         )}
                       />
                       <Metadata
-                        label="Specimens"
+                        label={kind === "release" ? "Released" : "Specimens"}
                         value={String(summary.specimenCount)}
                       />
                       <Metadata
@@ -1106,55 +1127,6 @@ export default function DBAMergePortal({
             })}
           </div>
         )}
-      </section>
-
-      <section className="dba-selection-footer">
-        <div>
-          <strong>
-            {selectedIds.size} submission
-            {selectedIds.size === 1 ? "" : "s"} selected
-          </strong>
-          <span>
-            Approve reviewed submissions, then publish approved records as an immutable dataset delta.
-          </span>
-        </div>
-
-        <div className="dba-bulk-actions">
-          <button
-            type="button"
-            className="secondary"
-            disabled={selectedIds.size === 0 || actionBusy || publishing}
-            onClick={() => void runBulkAction("approve")}
-          >
-            Approve Selected
-          </button>
-
-          <button
-            type="button"
-            className="danger"
-            disabled={selectedIds.size === 0 || actionBusy || publishing}
-            onClick={() => void runBulkAction("reject")}
-          >
-            Reject Selected
-          </button>
-
-          <button
-            type="button"
-            className="secondary"
-            disabled={selectedIds.size === 0 || actionBusy || publishing}
-            onClick={() => void runBulkAction("archive")}
-          >
-            Archive Selected
-          </button>
-
-          <button
-            type="button"
-            disabled={selectedIds.size === 0 || actionBusy || publishing}
-            onClick={() => void handlePublishSelected()}
-          >
-            {publishing ? "Publishing…" : "Publish Approved"}
-          </button>
-        </div>
       </section>
 
       {openRecord && (
@@ -1202,12 +1174,6 @@ export default function DBAMergePortal({
         </>}
       </dialog>
 
-      <p className="dba-user-note">
-        Signed in as{" "}
-        <strong>
-          {profile.displayName || profile.email || profile.uid}
-        </strong>
-      </p>
     </main>
   );
 }
@@ -1309,6 +1275,7 @@ function SubmissionViewer({
 
   const submission = record.submission;
   const metadata = submission.metadata;
+  const release = metadata.recordKind === "release";
   const summary = queueSummary(record);
   const status = submissionBusinessStatus(submission);
   const processing = submission.processing;
@@ -1330,7 +1297,7 @@ function SubmissionViewer({
           .map((row) =>
             display(
               firstValue(row, [
-                "ScientificName",
+                "ScientificName", "Scientific Name",
                 "scientificName",
               ]),
               "",
@@ -1352,7 +1319,7 @@ function SubmissionViewer({
       .filter(({ row }) => {
         const scientificName = display(
           firstValue(row, [
-            "ScientificName",
+            "ScientificName", "Scientific Name",
             "scientificName",
           ]),
           "",
@@ -1399,14 +1366,14 @@ function SubmissionViewer({
       if (specimenSort === "scientificName") {
         return display(
           firstValue(leftRow, [
-            "ScientificName",
+            "ScientificName", "Scientific Name",
             "scientificName",
           ]),
           "",
         ).localeCompare(
           display(
             firstValue(rightRow, [
-              "ScientificName",
+              "ScientificName", "Scientific Name",
               "scientificName",
             ]),
             "",
@@ -1417,10 +1384,10 @@ function SubmissionViewer({
       if (specimenSort === "quantityHigh") {
         return (
           (numeric(
-            firstValue(rightRow, ["Quantity", "quantity"]),
+            firstValue(rightRow, ["Quantity", "quantity", "Release Count"]),
           ) ?? 0) -
           (numeric(
-            firstValue(leftRow, ["Quantity", "quantity"]),
+            firstValue(leftRow, ["Quantity", "quantity", "Release Count"]),
           ) ?? 0)
         );
       }
@@ -1471,7 +1438,7 @@ function SubmissionViewer({
     },
     {
       id: "specimens",
-      label: "Specimens",
+      label: release ? "Release Batches" : "Specimens",
       count: summary.specimens.length,
     },
     {
@@ -1659,8 +1626,8 @@ function SubmissionViewer({
               </section>
 
               <section className="dba-detail-card">
-                <h3>Survey</h3>
-                <div className="dba-detail-grid">
+                <h3>{release ? "Release Information" : "Survey"}</h3>
+                {release ? <div className="dba-detail-grid">{Object.entries(summary.survey).map(([field,value])=><Metadata key={field} label={field} value={display(value)}/>)}</div> : <div className="dba-detail-grid">
                   <Metadata
                     label="Survey Date"
                     value={formatDate(summary.surveyDate)}
@@ -1700,7 +1667,7 @@ function SubmissionViewer({
                       ]),
                     )}
                   />
-                </div>
+                </div>}
               </section>
 
               <section className="dba-detail-card">
@@ -1839,7 +1806,14 @@ function SubmissionViewer({
             </section>
           )}
 
-          {activeTab === "specimens" && (
+          {activeTab === "specimens" && release && <section className="dba-detail-card">
+            <h3>Release Batches ({summary.specimens.length})</h3>
+            {summary.specimens.map((row,index)=><section key={index} className="dba-detail-card">
+              <h3>Batch {index+1} · {display(row["Scientific Name"])} · {display(row["Release Count"])} mussels</h3>
+              <div className="dba-detail-grid">{Object.entries(row).filter(([field])=>field!=="ReleaseBatchID").map(([field,value])=><Metadata key={field} label={field} value={display(value)}/>)}</div>
+            </section>)}
+          </section>}
+          {activeTab === "specimens" && !release && (
             <section className="dba-detail-card">
               <div className="dba-detail-heading">
                 <h3>Specimen Records</h3>
@@ -1936,7 +1910,7 @@ function SubmissionViewer({
                               <em>
                                 {display(
                                   firstValue(row, [
-                                    "ScientificName",
+                                    "ScientificName", "Scientific Name",
                                     "scientificName",
                                   ]),
                                 )}
@@ -2152,24 +2126,6 @@ function SubmissionViewer({
         </footer>
       </section>
     </div>
-  );
-}
-
-function StatCard({
-  label,
-  value,
-  detail,
-}: {
-  label: string;
-  value: number;
-  detail: string;
-}) {
-  return (
-    <article className="dba-stat-card">
-      <span>{label}</span>
-      <strong>{value}</strong>
-      <small>{detail}</small>
-    </article>
   );
 }
 

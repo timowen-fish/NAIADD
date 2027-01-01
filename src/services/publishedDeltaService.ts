@@ -1,3 +1,5 @@
+import { databaseRoute } from "./submissionRoute";
+import type { RecordKind } from "../types/surveySession";
 import {
   collection,
   doc,
@@ -17,9 +19,6 @@ import { buildMergePacket } from "./mergePacketService";
 import { sameSurvey } from "./submissionDeliveryModel";
 import { submissionRevision } from "./returnedSubmissionModel";
 
-const SUBMISSIONS_COLLECTION = "submissions";
-const PUBLISHED_DELTAS_COLLECTION = "publishedDeltas";
-const DELTA_INDEX_COLLECTION = "deltaIndex";
 const DELTA_INDEX_DOCUMENT = "current";
 
 const DELTA_SCHEMA_VERSION = 1;
@@ -312,6 +311,7 @@ function collectSiteIds(rows: readonly AnyRecord[]): string[] {
 async function buildStagedDelta(
   records: readonly SubmissionQueueRecord[],
   profile: UserProfile,
+  kind: RecordKind,
 ): Promise<StagedDelta> {
   validateSelectedRecords(records);
 
@@ -321,6 +321,7 @@ async function buildStagedDelta(
 
   const packet = buildMergePacket({
     records: [...records],
+    kind,
     generatedBy: {
       uid: profile.uid,
       displayName: profile.displayName || "",
@@ -391,10 +392,10 @@ async function buildStagedDelta(
   };
 }
 
-async function stageDelta(delta: StagedDelta): Promise<void> {
+async function stageDelta(delta: StagedDelta, kind: RecordKind): Promise<void> {
   const deltaRef = doc(
     db,
-    PUBLISHED_DELTAS_COLLECTION,
+    databaseRoute(kind).deltas,
     delta.metadata.deltaId,
   );
 
@@ -481,17 +482,17 @@ function normalizeDeltaIndex(value: unknown): PublishedDeltaIndex {
   };
 }
 
-async function finalizeDelta(delta: StagedDelta): Promise<string> {
+async function finalizeDelta(delta: StagedDelta, kind: RecordKind): Promise<string> {
   const publishedAt = new Date().toISOString();
 
   const deltaRef = doc(
     db,
-    PUBLISHED_DELTAS_COLLECTION,
+    databaseRoute(kind).deltas,
     delta.metadata.deltaId,
   );
   const indexRef = doc(
     db,
-    DELTA_INDEX_COLLECTION,
+    databaseRoute(kind).index,
     DELTA_INDEX_DOCUMENT,
   );
 
@@ -520,7 +521,7 @@ async function finalizeDelta(delta: StagedDelta): Promise<string> {
     for (const source of delta.submissions) {
       const sourceRef = doc(
         db,
-        SUBMISSIONS_COLLECTION,
+        databaseRoute(kind).submissions,
         source.documentId,
       );
       const sourceSnapshot = await transaction.get(sourceRef);
@@ -583,7 +584,7 @@ async function finalizeDelta(delta: StagedDelta): Promise<string> {
     delta.submissions.forEach((source) => {
       const sourceRef = doc(
         db,
-        SUBMISSIONS_COLLECTION,
+        databaseRoute(kind).submissions,
         source.documentId,
       );
 
@@ -605,13 +606,14 @@ async function finalizeDelta(delta: StagedDelta): Promise<string> {
 async function markDeltaFailed(
   deltaId: string,
   error: unknown,
+  kind: RecordKind,
 ): Promise<void> {
   const message =
     error instanceof Error ? error.message : String(error);
 
   try {
     await setDoc(
-      doc(db, PUBLISHED_DELTAS_COLLECTION, deltaId),
+      doc(db, databaseRoute(kind).deltas, deltaId),
       {
         status: "Failed",
         errorMessage: message,
@@ -626,12 +628,13 @@ async function markDeltaFailed(
 export async function publishSelectedSubmissions(
   records: readonly SubmissionQueueRecord[],
   profile: UserProfile,
+  kind: RecordKind = "survey",
 ): Promise<PublishSelectedSubmissionsResult> {
-  const delta = await buildStagedDelta(records, profile);
+  const delta = await buildStagedDelta(records, profile, kind);
 
   try {
-    await stageDelta(delta);
-    const publishedAt = await finalizeDelta(delta);
+    await stageDelta(delta, kind);
+    const publishedAt = await finalizeDelta(delta, kind);
 
     return {
       deltaId: delta.metadata.deltaId,
@@ -643,14 +646,14 @@ export async function publishSelectedSubmissions(
       publishedAt,
     };
   } catch (error) {
-    await markDeltaFailed(delta.metadata.deltaId, error);
+    await markDeltaFailed(delta.metadata.deltaId, error, kind);
     throw error;
   }
 }
 
-export async function getPublishedDeltaIndex(): Promise<PublishedDeltaIndex> {
+export async function getPublishedDeltaIndex(kind: RecordKind = "survey"): Promise<PublishedDeltaIndex> {
   const snapshot = await getDoc(
-    doc(db, DELTA_INDEX_COLLECTION, DELTA_INDEX_DOCUMENT),
+    doc(db, databaseRoute(kind).index, DELTA_INDEX_DOCUMENT),
   );
 
   if (!snapshot.exists()) {

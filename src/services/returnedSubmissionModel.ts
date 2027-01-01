@@ -1,3 +1,5 @@
+import { submissionKind } from "./submissionRoute.ts";
+import { recordKindOf } from "./releaseEntryModel.ts";
 // Shared, deterministic revision logic. No Firestore or browser state here.
 import type { ReturnedSubmissionLink, SurveySession } from "../types/surveySession";
 import type { SubmissionHistoryEvent, SubmissionStatus, SurveySubmission, SubmissionValidationIssue } from "../types/submission";
@@ -73,7 +75,7 @@ export function createReturnedDraft(submission: SurveySubmission, uid: string, n
   const returnedAt = submission.processing.returnedAt ?? submission.metadata.returnedAt;
   if (!validDate(returnedAt)) throw new Error("The DBA return has no valid revision timestamp. Ask the DBA to review this record.");
   if (!submission.payload?.location || !submission.payload?.survey || !Array.isArray(submission.payload.specimens) ||
-      !["standard_mussel", "quads", "musselrama"].includes(submission.metadata.specimenFormType ?? ""))
+      !["standard_mussel", "quads", "musselrama", "release_batch"].includes(submission.metadata.specimenFormType ?? ""))
     throw new Error("The returned submission does not contain a complete editable NAIADD survey.");
   const link: ReturnedSubmissionLink = {
     submissionId: submission.metadata.submissionId, revision: submissionRevision(submission), returnedAt,
@@ -83,13 +85,14 @@ export function createReturnedDraft(submission: SurveySubmission, uid: string, n
   return cleanJson({
     id: returnedDraftId(link), collectionId: submission.metadata.collectionId, ownerUid: uid,
     currentStep: "review", specimenFormType: submission.metadata.specimenFormType,
+    ...(submissionKind(submission) === "release" ? {recordKind:"release"} : {}),
     location: submission.payload.location, survey: submission.payload.survey, specimens: submission.payload.specimens,
     createdAt: now, updatedAt: now, version: 1, returnedSubmission: link,
   }) as SurveySession;
 }
 export function matchesReturnedSource(original: SurveySubmission, draft: SurveySession): boolean {
   const link = assertReturnedLink(draft);
-  return !!link && original.schemaVersion === 1 && original.metadata.ownerUid === draft.ownerUid &&
+  return !!link && submissionKind(original) === recordKindOf(draft) && original.schemaVersion === 1 && original.metadata.ownerUid === draft.ownerUid &&
     original.metadata.submittedByUid === draft.ownerUid && original.metadata.submissionId === link.submissionId &&
     original.metadata.collectionId === draft.collectionId && businessStatus(original) === "Returned" &&
     submissionRevision(original) === link.revision &&
@@ -125,7 +128,7 @@ export function makeResubmission(
 }
 export function confirmedResubmission(remote: SurveySubmission, draft: SurveySession): boolean {
   const link = assertReturnedLink(draft);
-  if (!link || remote.metadata.submissionId !== link.submissionId ||
+  if (!link || submissionKind(remote) !== recordKindOf(draft) || remote.metadata.submissionId !== link.submissionId ||
       submissionRevision(remote) !== link.revision + 1 ||
       !["Queued","Approved","Merged","Archived","Rejected","Returned"].includes(businessStatus(remote))) return false;
   const candidate = {

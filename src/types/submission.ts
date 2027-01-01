@@ -72,6 +72,7 @@ export type SubmissionMetadata = {
   appVersion: string;
   schemaVersion: SubmissionSchemaVersion;
   specimenFormType: SpecimenFormType | null;
+  recordKind?: "survey" | "release";
 
   createdAt: string;
   device: SubmissionDeviceMetadata;

@@ -11,6 +11,10 @@ import {
 } from "firebase/firestore";
 import { auth, db } from "../firebase";
 import type { SurveySession } from "../types/surveySession";
+import { validateSpecimenDetails } from "./specimenDetailsModel";
+import { assertSubmissionRoute, databaseRoute, submissionKind } from "./submissionRoute";
+import type { RecordKind } from "../types/surveySession";
+import { assertSurveyDeliveryRoute, validateReleaseDraft } from "./releaseEntryModel";
 import { commitSubmissionAttempt, flushHelperArchives } from "./surveyDurability";
 import {
   advanceDelivery, cleanJson, createCommitBody, deliveryId, permanentDeliveryError,
@@ -42,7 +46,6 @@ import {
 type UnknownRecord = Record<string, unknown>;
 
 const DEFAULT_APP_VERSION = "0.0.0";
-const SUBMISSIONS_COLLECTION = "submissions";
 const DEFAULT_LIST_LIMIT = Number.MAX_SAFE_INTEGER;
 
 function asRecord(value: unknown): UnknownRecord {
@@ -191,6 +194,10 @@ export function validateSubmissionSession(
   session: SurveySession,
 ): SubmissionValidationIssue[] {
   const issues: SubmissionValidationIssue[] = [];
+  try { assertSurveyDeliveryRoute(session); }
+  catch (error) {
+    return [{code:"wrong-database-route",message:error instanceof Error?error.message:"Invalid survey data route.",severity:"error",field:"recordKind"}];
+  }
 
   if (!session.ownerUid.trim()) {
     issues.push({
@@ -276,6 +283,9 @@ export function validateSubmissionSession(
           field: `specimens.${index}.Quantity`,
         });
       }
+
+      const detailError = validateSpecimenDetails(row);
+      if (detailError) issues.push({code:"invalid-specimen-details",message:`Specimen row ${rowNumber}: ${detailError}`,severity:"error",field:`specimens.${index}.SpecimenSurveyScore`});
 
       if (!cleanText(row.Condition)) {
         issues.push({
@@ -377,9 +387,10 @@ function createInitialProcessing(
 
 export function buildSurveySubmission(
   input: SubmissionBuildInput,
+  kind: RecordKind = "survey",
 ): SubmissionBuildResult {
   const { session, submitter } = input;
-  const issues = validateSubmissionSession(session);
+  const issues = kind === "release" ? validateReleaseDraft(session) : validateSubmissionSession(session);
 
   const errors = issues.filter(
     (issue) => issue.severity === "error",
@@ -437,6 +448,7 @@ export function buildSurveySubmission(
     schemaVersion: SUBMISSION_SCHEMA_VERSION,
     revision: 1,
     specimenFormType: session.specimenFormType ?? null,
+    ...(kind === "release" ? { recordKind: "release" as const } : {}),
 
     createdAt: nowIso,
     device: getSubmissionDeviceMetadata(),
@@ -459,7 +471,7 @@ export function buildSurveySubmission(
       actorType: "user",
       actorUid: submitter.uid,
       actorDisplayName: submitter.displayName || null,
-      message: "Survey submission package created.",
+      message: kind === "release" ? "Release submission package created." : "Survey submission package created.",
       fromBusinessStatus: null,
       toBusinessStatus: "Draft",
       fromProcessingState: null,
@@ -472,7 +484,7 @@ export function buildSurveySubmission(
       actorType: "user",
       actorUid: submitter.uid,
       actorDisplayName: submitter.displayName || null,
-      message: "Survey submitted for DBA review.",
+      message: kind === "release" ? "Release submitted for DBA review." : "Survey submitted for DBA review.",
       fromBusinessStatus: "Draft",
       toBusinessStatus: status,
       fromProcessingState: "Pending",
@@ -567,7 +579,7 @@ async function existingSubmission(record: DeliveryRecord): Promise<SurveySubmiss
   // Also reconcile submissions made by earlier NAIADD versions, whose document
   // IDs used the submitter name and local timestamp instead of a stable hash.
   const snapshot = await bounded(getDocsFromServer(query(
-    collection(db, SUBMISSIONS_COLLECTION),
+    collection(db, databaseRoute(submissionKind(record.submission)).submissions),
     where("metadata.ownerUid", "==", record.uid),
     where("metadata.collectionId", "==", record.submission.metadata.collectionId),
   )));
@@ -598,7 +610,7 @@ async function createRemoteSubmission(record: DeliveryRecord): Promise<void> {
   // An exists:false precondition prevents any overwrite, even by an admin.
   const response = await fetch(`https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents:commit`, {
     method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify(createCommitBody(projectId, record.submission)),
+    body: JSON.stringify(createCommitBody(projectId, record.submission, submissionKind(record.submission))),
     signal: AbortSignal.timeout(15000),
   });
   const body = await response.json();
@@ -670,11 +682,11 @@ export async function retrySubmissionDelivery(profile: UserProfile, id: string):
 
 // Corrections use the original document and an optimistic revision check, not
 // the create-only delivery queue. A local draft/attempt is retained on failure.
-async function resubmitReturnedSurvey(input: SubmitSurveyInput): Promise<SubmitSurveyResult> {
+async function resubmitReturnedSurvey(input: SubmitSurveyInput, kind: RecordKind): Promise<SubmitSurveyResult> {
   const draft = input.session;
   const uid = input.submitter.uid;
   const link = assertReturnedLink(draft)!;
-  const built = buildSurveySubmission({ ...input, submissionId: link.submissionId, status: "Queued" });
+  const built = buildSurveySubmission({ ...input, submissionId: link.submissionId, status: "Queued" }, kind);
   if (!built.ok) return failure("validation-failed", "The correction contains validation errors.", { errors: built.errors, warnings: built.warnings });
   const warnings = built.warnings;
   try {
@@ -689,7 +701,7 @@ async function resubmitReturnedSurvey(input: SubmitSurveyInput): Promise<SubmitS
     const archived = await flushHelperArchives(uid).catch(() => false);
     return failure("offline", "Correction saved locally. Open NAIADD online with the original account, then resubmit this draft. Corrections are not sent automatically.", { warnings, physicalBackupPending: !archived });
   }
-  const ref = doc(db, SUBMISSIONS_COLLECTION, link.submissionId);
+  const ref = doc(db, databaseRoute(kind).submissions, link.submissionId);
   async function readBack(): Promise<SurveySubmission | null> {
     if (!canDeliver(uid)) throw new Error("The matching online session is required.");
     const snapshot = await bounded(getDocFromServer(ref));
@@ -754,7 +766,9 @@ async function resubmitReturnedSurvey(input: SubmitSurveyInput): Promise<SubmitS
   }
 }
 
-export async function submitSurvey(input: SubmitSurveyInput): Promise<SubmitSurveyResult> {
+export async function submitSurvey(input: SubmitSurveyInput): Promise<SubmitSurveyResult> { return submitToDatabase(input, "survey"); }
+export async function submitRelease(input: SubmitSurveyInput): Promise<SubmitSurveyResult> { return submitToDatabase(input, "release"); }
+async function submitToDatabase(input: SubmitSurveyInput, kind: RecordKind): Promise<SubmitSurveyResult> {
   const uid = input.submitter.uid;
   if (auth.currentUser && auth.currentUser.uid !== uid) {
     return failure("authentication-required", "The signed-in account does not match the submitting user.");
@@ -763,17 +777,20 @@ export async function submitSurvey(input: SubmitSurveyInput): Promise<SubmitSurv
     return failure("owner-mismatch", "This survey belongs to a different user and cannot be submitted from this account.");
   }
   try {
-    if (assertReturnedLink(input.session)) return await resubmitReturnedSurvey(input);
+    if (kind === "survey") assertSurveyDeliveryRoute(input.session);
+    else { const errors = validateReleaseDraft(input.session); if (errors.length) return failure("validation-failed", "Release validation failed.", { errors }); }
+    if (assertReturnedLink(input.session)) return await resubmitReturnedSurvey(input, kind);
   } catch (error) {
     return failure("validation-failed", error instanceof Error ? error.message : "Invalid correction link.", { cause: error });
   }
-  const id = await deliveryId(uid, collectionIdFromSession(input.session));
-  const built = buildSurveySubmission({ ...input, submissionId: id, status: "Queued" });
+  const id = await deliveryId(uid, collectionIdFromSession(input.session), kind);
+  const built = buildSurveySubmission({ ...input, submissionId: id, status: "Queued" }, kind);
   if (!built.ok) return failure("validation-failed", "The survey contains validation errors and was not submitted.", { errors: built.errors, warnings: built.warnings });
   const { warnings } = built;
   let record: DeliveryRecord;
   try {
     const submission = cleanJson(built.submission) as SurveySubmission;
+    assertSubmissionRoute(submission, kind);
     // Record every attempted survey package, even if it conflicts with an
     // existing queued revision. The original draft is never removed here.
     await commitSubmissionAttempt(submission);
@@ -810,9 +827,9 @@ export async function submitSurvey(input: SubmitSurveyInput): Promise<SubmitSurv
   };
 }
 
-export async function getSubmission(submissionId: string): Promise<SurveySubmission | null> {
+export async function getSubmission(submissionId: string, kind: RecordKind = "survey"): Promise<SurveySubmission | null> {
   if (!submissionId.trim()) return null;
-  const snapshot = await bounded(getDocFromServer(doc(db, SUBMISSIONS_COLLECTION, submissionId.trim())));
+  const snapshot = await bounded(getDocFromServer(doc(db, databaseRoute(kind).submissions, submissionId.trim())));
   if (!snapshot.exists() || snapshot.metadata.hasPendingWrites) return null;
   return documentSubmission(snapshot.data());
 }
@@ -820,9 +837,13 @@ export async function getSubmission(submissionId: string): Promise<SurveySubmiss
 export async function listMySubmissions(ownerUid: string, maximumResults = DEFAULT_LIST_LIMIT): Promise<SurveySubmission[]> {
   if (!ownerUid.trim()) return [];
   if (!canDeliver(ownerUid)) throw new Error("An online session with the original account is required.");
-  const snapshot = await bounded(getDocsFromServer(query(collection(db, SUBMISSIONS_COLLECTION), where("metadata.ownerUid", "==", ownerUid))));
-  if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites || !canDeliver(ownerUid)) throw new Error("Server history could not be verified.");
-  const records = snapshot.docs.map(item => documentSubmission(item.data()))
+  const snapshots = await Promise.all((["survey", "release"] as const).map(kind => bounded(getDocsFromServer(query(collection(db, databaseRoute(kind).submissions), where("metadata.ownerUid", "==", ownerUid))))));
+  if (snapshots.some(snapshot => snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) || !canDeliver(ownerUid)) throw new Error("Server history could not be verified.");
+  const records = snapshots.flatMap((snapshot,index) => snapshot.docs.map(item => {
+    const record = documentSubmission(item.data());
+    if (record) assertSubmissionRoute(record,index===0?"survey":"release");
+    return record;
+  }))
     .filter((item): item is SurveySubmission => item !== null && item.metadata.ownerUid === ownerUid)
     .sort((left, right) => right.metadata.createdAt.localeCompare(left.metadata.createdAt));
   return records.slice(0, Math.max(1, maximumResults));

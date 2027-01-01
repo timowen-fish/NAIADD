@@ -1,3 +1,6 @@
+import { assertSubmissionRoute } from "./submissionRoute";
+import { projectReleaseRows } from "./releaseEntryModel";
+import type { RecordKind, SurveySession } from "../types/surveySession";
 import type { SubmissionQueueRecord } from "./submissionQueueService";
 import { submissionPayload } from "./submissionQueueService";
 
@@ -16,7 +19,7 @@ export type MergePacket = {
   packetId: string;
   generatedAt: string;
   generatedBy: MergePacketGenerator;
-  source: "Firestore submissions";
+  source: "Firestore submissions" | "Firestore releaseSubmissions";
   summary: {
     submissionCount: number;
     rowCount: number;
@@ -35,6 +38,7 @@ type BuildMergePacketInput = {
   records: SubmissionQueueRecord[];
   generatedBy: MergePacketGenerator;
   now?: Date;
+  kind?: RecordKind;
 };
 
 function asRecord(value: unknown): AnyRecord {
@@ -67,6 +71,11 @@ function flattenSubmission(
   const specimens = Array.isArray(payload.specimens)
     ? payload.specimens.map(asRecord)
     : [];
+
+  if (submission.metadata.specimenFormType === "release_batch" ||
+      specimens.some(row => "Release Count" in row || "ReleaseBatchID" in row || "Release Type" in row)) {
+    throw new Error("Release records require a separate Release Database publication route.");
+  }
 
   const base: AnyRecord = {
     ...location,
@@ -113,6 +122,7 @@ export function buildMergePacket({
   records,
   generatedBy,
   now = new Date(),
+  kind = "survey",
 }: BuildMergePacketInput): MergePacket {
   if (records.length === 0) {
     throw new Error(
@@ -132,14 +142,39 @@ export function buildMergePacket({
     seenDocumentIds.add(record.documentId);
   }
 
-  const rowsToAppend = records.flatMap(flattenSubmission);
+  const rowsToAppend = records.flatMap(record => {
+    assertSubmissionRoute(record.submission, kind);
+    if (kind === "survey") return flattenSubmission(record);
+    const { metadata, payload } = record.submission;
+    const session: SurveySession = {
+      id: record.documentId, ownerUid: metadata.ownerUid, collectionId: metadata.collectionId,
+      recordKind: "release", specimenFormType: "release_batch", currentStep: "submit",
+      location: payload.location, survey: payload.survey, specimens: payload.specimens,
+      createdAt: metadata.createdAt, updatedAt: metadata.createdAt, version: 1,
+    };
+    const { rows } = projectReleaseRows(session);
+    return rows.map((row, index) => ({
+      ...row, Dataset: "BrianReleaseDatabase", "Release Event": "NAIADD_" + record.documentId,
+      FlatRowID: "NAIADD_" + record.documentId + "_" + (index + 1),
+      TableID: "NAIADD_" + record.documentId + "_" + (index + 1),
+      SiteID: session.location!.SiteID, ScientificName: row["Scientific Name"],
+      "BOVA Species Code": row.BOVA ?? "", ReleaseDate: row["Release Date"],
+      ReleaseLatitude: row["Release Latitude - DS Limit"], ReleaseLongitude: row["Release Longitude - DS Limit"],
+      Release_Latitude: row["Release Latitude - DS Limit"], Release_Longitude: row["Release Longitude - DS Limit"],
+      SpatialValid: true, SpatialStatus: "Valid",
+      SiteName: row["Release Site Location"], Waterbody: row["Release River"],
+      LocationDescription: session.location!.LocDescription ?? "", Surveyors: row["Release Crew"],
+      Project: row["Affiliated Projects"] ?? "", Taxa: "Mussel",
+      SubmissionID: metadata.submissionId, SubmissionDocumentID: record.documentId,
+    }));
+  });
 
   return {
     packetSchemaVersion: MERGE_PACKET_SCHEMA_VERSION,
     packetId: `MERGE_${safeTimestamp(now)}_${crypto.randomUUID()}`,
     generatedAt: now.toISOString(),
     generatedBy,
-    source: "Firestore submissions",
+    source: kind === "release" ? "Firestore releaseSubmissions" : "Firestore submissions",
     summary: {
       submissionCount: records.length,
       rowCount: rowsToAppend.length,

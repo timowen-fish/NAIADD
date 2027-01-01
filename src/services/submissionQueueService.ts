@@ -1,3 +1,5 @@
+import { assertSubmissionRoute, databaseRoute } from "./submissionRoute";
+import type { RecordKind } from "../types/surveySession";
 import {
   collection,
   doc,
@@ -18,7 +20,6 @@ import type {
 } from "../types/submission";
 import type { UserProfile } from "../types/user";
 
-const SUBMISSIONS_COLLECTION = "submissions";
 
 export type SubmissionQueueRecord = {
   documentId: string;
@@ -28,6 +29,7 @@ export type SubmissionQueueRecord = {
 type StatusUpdateOptions = {
   reason?: string;
   expectedRevision?: number;
+  kind?: RecordKind;
 };
 
 function isSubmissionStatus(value: unknown): value is SubmissionStatus {
@@ -167,7 +169,7 @@ async function updateSubmissionStatus(
 ): Promise<void> {
   const submissionRef = doc(
     db,
-    SUBMISSIONS_COLLECTION,
+    databaseRoute(options.kind ?? "survey").submissions,
     documentId,
   );
 
@@ -179,6 +181,7 @@ async function updateSubmissionStatus(
     }
 
     const submission = snapshot.data() as SurveySubmission;
+    assertSubmissionRoute(submission, options.kind ?? "survey");
     if (options.expectedRevision !== undefined && submissionRevision(submission) !== options.expectedRevision)
       throw new Error("This submission has a newer revision. Refresh and review it again.");
     const currentStatus = submissionBusinessStatus(submission);
@@ -292,10 +295,11 @@ export function submissionPayload(
 
 export async function listSubmissionQueue(
   maximumResults = Number.MAX_SAFE_INTEGER,
+  kind: RecordKind = "survey",
 ): Promise<SubmissionQueueRecord[]> {
   // Do not limit an unordered document-ID query before sorting: it can hide
   // brand-new submissions or older items still awaiting DBA review.
-  const snapshot = await getDocsFromServer(collection(db, SUBMISSIONS_COLLECTION));
+  const snapshot = await getDocsFromServer(collection(db, databaseRoute(kind).submissions));
   if (snapshot.metadata.hasPendingWrites) throw new Error("DBA queue is not yet server-verified.");
 
   return snapshot.docs
@@ -305,6 +309,7 @@ export async function listSubmissionQueue(
     .filter(
       (item): item is SubmissionQueueRecord => item !== null,
     )
+    .map(item => { assertSubmissionRoute(item.submission, kind); return item; })
     .sort((left, right) =>
       right.submission.metadata.createdAt.localeCompare(
         left.submission.metadata.createdAt,
@@ -316,6 +321,7 @@ export async function approveSubmission(
   documentId: string,
   profile: UserProfile,
   expectedRevision?: number,
+  kind: RecordKind = "survey",
 ): Promise<void> {
   await updateSubmissionStatus(
     documentId,
@@ -323,7 +329,7 @@ export async function approveSubmission(
     profile,
     "Approved",
     "Submission approved for publication.",
-    { expectedRevision },
+    { expectedRevision, kind },
   );
 }
 
@@ -332,6 +338,7 @@ export async function rejectSubmission(
   reason: string,
   profile: UserProfile,
   expectedRevision?: number,
+  kind: RecordKind = "survey",
 ): Promise<void> {
   const cleanedReason = reason.trim();
 
@@ -345,7 +352,7 @@ export async function rejectSubmission(
     profile,
     "Rejected",
     `Submission rejected: ${cleanedReason}`,
-    { reason: cleanedReason, expectedRevision },
+    { reason: cleanedReason, expectedRevision, kind },
   );
 }
 
@@ -353,6 +360,7 @@ export async function archiveSubmission(
   documentId: string,
   profile: UserProfile,
   expectedRevision?: number,
+  kind: RecordKind = "survey",
 ): Promise<void> {
   await updateSubmissionStatus(
     documentId,
@@ -360,7 +368,7 @@ export async function archiveSubmission(
     profile,
     "Archived",
     "Submission archived.",
-    { expectedRevision },
+    { expectedRevision, kind },
   );
 }
 
@@ -368,10 +376,11 @@ export async function retrySubmission(
   documentId: string,
   profile: UserProfile,
   expectedRevision?: number,
+  kind: RecordKind = "survey",
 ): Promise<void> {
   const submissionRef = doc(
     db,
-    SUBMISSIONS_COLLECTION,
+    databaseRoute(kind).submissions,
     documentId,
   );
 
@@ -383,6 +392,7 @@ export async function retrySubmission(
     }
 
     const submission = snapshot.data() as SurveySubmission;
+    assertSubmissionRoute(submission, kind);
     if (expectedRevision !== undefined && submissionRevision(submission) !== expectedRevision) throw new Error("Review the newer revision first.");
     const processing = processingDefaults(submission);
 
@@ -423,14 +433,15 @@ export async function retrySubmission(
 
 
 export async function returnSubmissionForEdits(
-  documentId: string, reason: string, profile: UserProfile, expectedRevision: number,
+  documentId: string, reason: string, profile: UserProfile, expectedRevision: number, kind: RecordKind = "survey",
 ): Promise<void> {
   if (!profile.active || profile.role !== "admin") throw new Error("Only an active administrator can return a submission.");
-  const ref = doc(db, SUBMISSIONS_COLLECTION, documentId);
+  const ref = doc(db, databaseRoute(kind).submissions, documentId);
   await runTransaction(db, async transaction => {
     const snapshot = await transaction.get(ref);
     if (!snapshot.exists()) throw new Error("The submission no longer exists.");
     const current = snapshot.data() as SurveySubmission;
+    assertSubmissionRoute(current, kind);
     // Metadata IDs historically match the Firestore document ID. Refuse an
     // ambiguous legacy record rather than creating another submission.
     if (current.metadata.submissionId !== documentId) throw new Error("Submission identity needs DBA attention.");

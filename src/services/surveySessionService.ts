@@ -5,6 +5,7 @@ import type {
 import { collection, getDocsFromServer } from "firebase/firestore";
 import { auth, db } from "../firebase";
 import type { SurveySubmission } from "../types/submission";
+import { isReleaseDraft, releaseTotal, releaseSpeciesCount, validateReleaseDetails, validateReleaseBatch, validateReleaseDraft } from "./releaseEntryModel";
 import { assertReturnedLink, createReturnedDraft } from "./returnedSubmissionModel";
 import {
   commitBrowserSurveyState,
@@ -381,6 +382,7 @@ function dispatchSessionEvent(
 }
 
 function countSpecimens(session: SurveySession): number {
+  if (isReleaseDraft(session)) return releaseTotal(session.specimens);
   return session.specimens.reduce((total, specimen) => {
     const row = asRecord(specimen);
     const speciesName = textValue(
@@ -407,6 +409,7 @@ function countSpecimens(session: SurveySession): number {
 }
 
 function countSpecies(session: SurveySession): number {
+  if (isReleaseDraft(session)) return releaseSpeciesCount(session.specimens);
   const species = new Set<string>();
 
   for (const specimen of session.specimens) {
@@ -430,6 +433,11 @@ function countSpecies(session: SurveySession): number {
 }
 
 function completedStepCount(session: SurveySession): number {
+  if (isReleaseDraft(session)) {
+    return Number(!!session.location) + Number(validateReleaseDetails(session.survey).length===0) +
+      Number(session.specimens.length > 0 && session.specimens.every((row,i)=>validateReleaseBatch(row,i).length===0)) +
+      Number(validateReleaseDraft(session).length===0);
+  }
   let completed = 0;
 
   if (session.location) {
@@ -481,6 +489,7 @@ export function getSurveyDraftMetadata(
   const surveyDate = textValue(
     survey,
     [
+      "Release Date",
       "Survey_Date",
       "SurveyDate",
       "surveyDate",
@@ -512,10 +521,11 @@ export function getSurveyDraftMetadata(
     siteName,
     surveyDate,
     normalized.specimenFormType ?? "",
+    isReleaseDraft(normalized) ? "Release Data" : "Survey Data",
     ...normalized.specimens.map((specimen) =>
       textValue(
         asRecord(specimen),
-        ["ScientificName", "scientificName", "Species", "species"],
+        ["Scientific Name", "ScientificName", "scientificName", "Species", "species"],
         "",
       ),
     ),

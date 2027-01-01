@@ -134,7 +134,7 @@ function submissionMetrics(submission: SurveySubmission) {
 
   const realRows = rows.filter((row) => {
     const scientificName = display(
-      firstValue(row, ["ScientificName", "scientificName"]),
+      firstValue(row, ["ScientificName", "Scientific Name", "scientificName"]),
       "",
     );
 
@@ -144,7 +144,7 @@ function submissionMetrics(submission: SurveySubmission) {
   const specimenCount = realRows.reduce(
     (sum, row) =>
       sum +
-      (numeric(firstValue(row, ["Quantity", "quantity"])) ?? 1),
+      (numeric(firstValue(row, ["Quantity", "quantity", "Release Count"])) ?? 1),
     0,
   );
 
@@ -152,7 +152,7 @@ function submissionMetrics(submission: SurveySubmission) {
     realRows
       .map((row) =>
         display(
-          firstValue(row, ["ScientificName", "scientificName"]),
+          firstValue(row, ["ScientificName", "Scientific Name", "scientificName"]),
           "",
         ),
       )
@@ -179,7 +179,7 @@ function searchableText(submission: SurveySubmission): string {
     display(firstValue(location, ["SiteName", "siteName"]), ""),
     display(
       firstValue(survey, [
-        "Survey_Date",
+        "Survey_Date", "Release Date",
         "SurveyDate",
         "surveyDate",
         "Date",
@@ -248,6 +248,7 @@ export default function SubmissionHistoryPage({
         createdAt: submission.metadata.createdAt,
         updatedAt: record.updatedAt,
         specimenFormType: submission.metadata.specimenFormType,
+        ...(submission.metadata.recordKind === "release" ? {recordKind:"release" as const} : {}),
         ...submission.payload,
       });
     } catch (error) { setMessage("Unable to export queued survey: " + String(error)); }
@@ -398,7 +399,7 @@ export default function SubmissionHistoryPage({
       <header className="submission-history-header">
         <div>
           <p className="submission-history-eyebrow">
-            Submitted Surveys
+            Submitted Surveys & Releases
           </p>
           <h1>Submission History</h1>
           <span>
@@ -420,16 +421,16 @@ export default function SubmissionHistoryPage({
       {localQueue.some(r => r.state !== "confirmed") && (
         <section className="submission-history-local-queue">
           <h2>Local Delivery Queue</h2>
-          <p>These surveys have not been confirmed by the DBA server. They are not included in Total Submitted.</p>
+          <p>These submissions have not been confirmed by the DBA server. They are not included in Total Submitted.</p>
           {localQueue.filter(r => r.state !== "confirmed").map(record => (
             <article key={record.id}>
               <div>
-                <strong>{record.submission.metadata.collectionId}</strong>
+                <strong>{record.submission.metadata.recordKind === "release" ? "Release Data" : "Survey Data"} · {record.submission.metadata.collectionId}</strong>
                 <p>{record.state === "blocked" ? "Needs attention — retry manually" : "Awaiting confirmed delivery"}</p>
                 <small>{record.lastError ?? "Waiting for an online session."}</small>
                 <small>Attempts: {record.attempts} · Updated {formatDateTime(record.updatedAt)}</small>
               </div>
-              <button type="button" className="submission-history-refresh" onClick={() => exportQueuedSurvey(record)}>Save Queued Survey File</button>
+              <button type="button" className="submission-history-refresh" onClick={() => exportQueuedSurvey(record)}>Save Queued Submission File</button>
               {hasPermission(profile.role, "submitDrafts") && <button type="button" className="submission-history-refresh"
                 disabled={!!retrying} onClick={() => void retryDelivery(record)}>
                 {retrying === record.id ? "Checking…" : "Retry Delivery"}
@@ -587,7 +588,7 @@ function SubmissionCard({
   );
 
   const surveyDate = firstValue(survey, [
-    "Survey_Date",
+    "Survey_Date", "Release Date",
     "SurveyDate",
     "surveyDate",
     "Date",
@@ -603,7 +604,7 @@ function SubmissionCard({
       <div className="submission-history-card-top">
         <div>
           <p className="submission-history-card-eyebrow">
-            {formatDate(surveyDate)}
+            {submission.metadata.recordKind === "release" ? "Release Data" : "Survey Data"} · {formatDate(surveyDate)}
           </p>
           <h2>{waterbody}</h2>
           <span>{siteName}</span>
@@ -725,7 +726,7 @@ function SubmissionDetailModal({
 
   const surveyDate = formatDate(
     firstValue(survey, [
-      "Survey_Date",
+      "Survey_Date", "Release Date",
       "SurveyDate",
       "surveyDate",
       "Date",
@@ -825,7 +826,7 @@ function SubmissionDetailModal({
         />
 
         <DetailSection
-          title="Survey Information"
+          title={submission.metadata.recordKind === "release" ? "Release Information" : "Survey Information"}
           record={survey}
         />
 
@@ -835,12 +836,12 @@ function SubmissionDetailModal({
               <p className="submission-history-eyebrow">
                 Biological Payload
               </p>
-              <h3>Specimens</h3>
+              <h3>{submission.metadata.recordKind === "release" ? "Release Batches" : "Specimens"}</h3>
             </div>
             <span>{rows.length} rows</span>
           </div>
 
-          {rows.length === 0 ? (
+          {submission.metadata.recordKind === "release" ? rows.map((row,index)=><DetailSection key={index} title={`Batch ${index+1} · ${display(row["Scientific Name"])}`} record={row}/>) : rows.length === 0 ? (
             <p className="submission-history-no-data">
               No specimen rows were stored with this submission.
             </p>
@@ -865,7 +866,7 @@ function SubmissionDetailModal({
                     {display(
                       firstValue(row, [
                         "Quantity",
-                        "quantity",
+                        "quantity", "Release Count",
                       ]),
                       "1",
                     )}

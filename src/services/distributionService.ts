@@ -1,4 +1,5 @@
-import { readProductionRows } from "./snapshotService";
+import { readProductionRows, readReleaseSnapshotDataset } from "./snapshotService";
+import { buildReleaseDashboardAnalytics } from "./releaseDashboardModel.ts";
 
 export type DistributionCondition = "Live" | "Shell" | "Historic" | "Unknown";
 
@@ -65,6 +66,7 @@ const SNAPSHOT_COLUMNS = [
 
 let manifestRequest: Promise<DistributionManifest> | null = null;
 const datasetRequests = new Map<DatasetManifestEntry, Promise<DistributionRecord[]>>();
+const releaseBaselineRows = new Map<DatasetManifestEntry, JsonRecord[]>();
 let speciesRequest: Promise<Map<string, DistributionSpecies>> | null = null;
 
 function loadManifest(): Promise<DistributionManifest> {
@@ -264,12 +266,13 @@ function normalizeRecord(
       "SurveyDate",
       "Survey_Date",
       "ReleaseDate",
+      "Release Date",
       "ObsDate",
       "Date",
     ]),
   );
   const bova = normalizeBova(
-    first(row, ["BOVA", "Bova", "bova", "SppBova"]),
+    first(row, ["BOVA", "Bova", "bova", "BOVA Species Code", "SppBova"]),
   );
   const scientificName = text(
     first(row, [
@@ -283,7 +286,7 @@ function normalizeRecord(
   return {
     id: sourceFile === "NAIADD_Snapshot.parquet"
       ? `${text(first(row, ["TableID", "SpecimenID", "CollectionID"])) || "snapshot"}__${sourceRow}`
-      : text(first(row, ["TableID", "SpecimenID", "CollectionID"])) ||
+      : text(first(row, group === "Brian Release Database" ? ["FlatRowID", "TableID", "SpecimenID", "CollectionID"] : ["TableID", "SpecimenID", "CollectionID"])) ||
         `${sourceFile.replace(/\.rds$/i, "")}__${sourceRow}`,
     sourceRow,
     sourceFile,
@@ -305,6 +308,7 @@ function normalizeRecord(
         first(row, [
           "Project",
           "project",
+          "Affiliated Projects",
           "PartnersandAffiliatedProjects",
           "DB_Description",
         ]),
@@ -360,6 +364,8 @@ function loadStaticDataset(dataset: DatasetManifestEntry): Promise<DistributionR
   if (existing) return existing;
   const request = (async () => {
     const loaded: DistributionRecord[] = [];
+    const rawRelease: JsonRecord[] = [];
+    const isRelease = datasetGroup(dataset.dataset,dataset.sourceFile) === "Brian Release Database";
     let sourceRow = 0;
     const files = Array.isArray(dataset.files) ? dataset.files : [dataset.files];
     if (!files.length || files.some(path => typeof path !== "string" ||
@@ -368,6 +374,7 @@ function loadStaticDataset(dataset: DatasetManifestEntry): Promise<DistributionR
     for (const path of files) {
       // Exact URLs work with both the helper and the PWA precache.
       const rows = await fetchJsonRows(`${DISTRIBUTION_BASE}/observations/${path}`, "no-cache");
+      if(isRelease) rawRelease.push(...rows);
       for (const row of rows) {
         const normalized = normalizeRecord(
           { ...row, Dataset: row.Dataset || dataset.dataset }, dataset.sourceFile, ++sourceRow,
@@ -375,6 +382,7 @@ function loadStaticDataset(dataset: DatasetManifestEntry): Promise<DistributionR
         if (normalized) loaded.push(normalized);
       }
     }
+    if(isRelease) releaseBaselineRows.set(dataset,rawRelease);
     return loaded;
   })().catch(error => { datasetRequests.delete(dataset); throw error; });
   datasetRequests.set(dataset, request);
@@ -386,6 +394,7 @@ async function loadStaticRecords(): Promise<DistributionRecord[]> {
   const loaded: DistributionRecord[] = [];
   // Keep the large partitions sequential to bound peak memory.
   for (const dataset of manifest.datasets) {
+    if (datasetGroup(dataset.dataset,dataset.sourceFile) === "Brian Release Database") continue;
     for (const record of await loadStaticDataset(dataset)) loaded.push(record);
   }
   return loaded;
@@ -462,33 +471,54 @@ async function readSpeciesReference(): Promise<Map<string, DistributionSpecies>>
 }
 
 
-export async function loadBrianReleaseRecords(): Promise<DistributionRecord[]> {
+// Return the raw rows, normalized map records and snapshot identity from the
+// same read; never aggregate one revision and map a different one.
+async function loadReleaseView(requireHosted = false) {
+  const snapshot = await readReleaseSnapshotDataset();
+  if(requireHosted && !snapshot?.hosted)
+    throw new Error("Release Database has not been synchronized. Use Sync Database on the Dashboard.");
+
   const [historical, speciesReference] = await Promise.all([
-    loadStaticReleaseRecords(),
+    snapshot === null ? loadStaticReleaseRecords() : Promise.resolve(snapshot.rows.map((row,index)=>normalizeRecord({...row,Dataset:"BrianReleaseDatabase"},row.SubmissionDocumentID ? "NAIADD Release Publication" : "NAIADD Release Snapshot "+snapshot.baseVersion,index+1)).filter((row): row is DistributionRecord=>row!==null)),
     loadSpeciesReference(),
   ]);
-
-  return historical
+  const records = historical
     .filter((record) => record.datasetGroup === "Brian Release Database")
     .map((record) => {
       const referenceSpecies = speciesReference.get(bovaMatchKey(record.bova));
       if (!referenceSpecies) return record;
-      return {
-        ...record,
-        bova: referenceSpecies.bova,
-        scientificName: referenceSpecies.scientificName,
-      };
+      return {...record,bova:referenceSpecies.bova,scientificName:referenceSpecies.scientificName};
     });
+  const rows = snapshot?.rows ?? [...releaseBaselineRows.values()].flat();
+  return {rows,records,synchronized:snapshot!==null,baseVersion:snapshot?.baseVersion,
+    hosted:snapshot?.hosted ?? false,checkedAt:snapshot?.checkedAt,
+    publishedRowCount:snapshot?.publishedRowCount ?? 0};
+}
+
+export async function loadBrianReleaseRecords(): Promise<DistributionRecord[]> {
+  return (await loadReleaseView()).records;
+}
+
+// Query Data must never silently substitute the migration-only bundled data.
+export async function loadSynchronizedReleaseRecords(): Promise<DistributionRecord[]> {
+  return (await loadReleaseView(true)).records;
+}
+
+export async function loadReleaseDashboardData() {
+  const view = await loadReleaseView();
+  // All raw data is included, regardless of whether a record can be mapped.
+  return {...view,analytics:buildReleaseDashboardAnalytics(view.rows,view.records)};
 }
 
 export async function loadDistributionRecords(): Promise<DistributionRecord[]> {
-  const [snapshot, historical, speciesReference] = await Promise.all([
+  const [snapshot, historical, speciesReference, releases] = await Promise.all([
     loadSnapshotRecords(),
     loadStaticRecords(),
     loadSpeciesReference(),
+    loadBrianReleaseRecords(),
   ]);
 
-  return [...snapshot, ...historical].map((record) => {
+  return [...snapshot, ...historical, ...releases].map((record) => {
     const referenceSpecies = speciesReference.get(bovaMatchKey(record.bova));
 
     if (!referenceSpecies) return record;
@@ -574,4 +604,11 @@ export function exportDistributionRecords(
   anchor.click();
   anchor.remove();
   URL.revokeObjectURL(url);
+}
+
+export async function loadReleaseDashboardRows(): Promise<{ rows: JsonRecord[]; synchronized: boolean }> {
+  const snapshot = await readReleaseSnapshotDataset();
+  if (snapshot !== null) return {rows:snapshot.rows,synchronized:true};
+  await loadStaticReleaseRecords();
+  return {rows:[...releaseBaselineRows.values()].flat(), synchronized:false};
 }

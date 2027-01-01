@@ -125,3 +125,50 @@ test("DBA service refuses stale approval after a new revision and requires admin
   await assert.rejects(()=>approveSubmission("SUB_OLD_17",admin,1),/newer revision/);
   assert.equal(state.doc.processing.businessStatus,"Queued");
 });
+test("release workflow never writes to original survey Firestore or delivery queue",async()=>{
+  const input=fixture();
+  input.session={...input.session,id:"release-fixture",returnedSubmission:undefined,recordKind:"release",specimenFormType:"release_batch",
+    survey:{"Release Date":"2026-12-29","Release Crew":"Fixture"},
+    specimens:[{ReleaseBatchID:"batch-1","Scientific Name":"Fixture","Release Count":"5","Release Type":"Tagged","Hatchery Name":"Test"}]};
+  const before=structuredClone(state.doc);
+  const result=await submitSurvey(input);
+  assert.equal(result.ok,false);assert.match(result.message,/Release data cannot be sent/);
+  assert.equal(state.writeCount,0);assert.equal(state.reads,0);assert.equal(state.archives.length,0);
+  assert.deepEqual(state.doc,before);
+});
+test("survey merge-packet builder rejects manually misrouted release documents", async()=>{
+  const {buildMergePacket}=await import("../src/services/mergePacketService.ts");
+  const submission=source();
+  submission.metadata.specimenFormType="release_batch";
+  submission.payload.specimens=[{"ReleaseBatchID":"fixture","Release Count":"50","Scientific Name":"Test"}];
+  assert.throws(()=>buildMergePacket({records:[{documentId:"fixture",submission}],generatedBy:admin}),/separate Release Database/);
+});
+
+test("additional specimen fields survive returned submission acknowledgement and survey merge packet without overriding survey fields",async()=>{
+  const input=fixture();
+  input.session.survey={...input.session.survey,IdentifiedBy:"Survey-wide identifier",SamplingMethod:"Survey method"};
+  Object.assign(input.session.specimens[0],{SpecimenIdentifiedBy:"Specimen identifier",SpecimenMethod:"Snorkel; Viewscope",MeasurementType:"Total length",MeasurementNotes:"Exact notes",SpecimenTagged:"Yes"});
+  const result=await submitSurvey(input);
+  assert.equal(result.ok,true);
+  const {buildMergePacket}=await import("../src/services/mergePacketService.ts");
+  const packet=buildMergePacket({records:[{documentId:"SUB_OLD_17",submission:state.doc}],generatedBy:admin});
+  const row=packet.rowsToAppend[0];
+  assert.equal(row.IdentifiedBy,"Survey-wide identifier");
+  assert.equal(row.SamplingMethod,"Survey method");
+  assert.equal(row.SpecimenIdentifiedBy,"Specimen identifier");
+  assert.equal(row.SpecimenMethod,"Snorkel; Viewscope");
+  assert.equal(row.MeasurementType,"Total length");
+  assert.equal(row.MeasurementNotes,"Exact notes");
+  assert.equal(row.SpecimenTagged,"Yes");
+});
+
+test("DBA merge packet retains all four dimensions, custom crew size and equipment on the same observation",async()=>{
+  const {buildMergePacket}=await import("../src/services/mergePacketService.ts");
+  const submission=source();
+  const dimensions={TotalLength:"48.2",CarapaceLength:"29.1",TotalWidth:"23.5",TotalDepth:"16.2"};
+  Object.assign(submission.payload.specimens[0],dimensions);
+  Object.assign(submission.payload.survey,{Collectors:"A, B",NumberOfCollectors:5,TotalPersonHours:10,Equipment:"Quadrat; Snorkel Gear"});
+  const row=buildMergePacket({records:[{documentId:"fixture",submission}],generatedBy:admin}).rowsToAppend[0];
+  for(const [key,value] of Object.entries(dimensions))assert.equal(row[key],value);
+  assert.equal(row.NumberOfCollectors,5);assert.equal(row.TotalPersonHours,10);assert.equal(row.Equipment,"Quadrat; Snorkel Gear");
+});

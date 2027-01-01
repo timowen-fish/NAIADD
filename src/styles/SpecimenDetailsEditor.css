@@ -1,0 +1,18 @@
+.specimen-detail-editor { border:1px solid var(--vadma-border,#464953); border-radius:14px; background:var(--vadma-card-bg,#262a32); padding:14px; margin:10px 0; color:var(--vadma-text,#f8fafc); }
+.specimen-detail-editor header { display:flex; align-items:flex-start; justify-content:space-between; gap:14px; flex-wrap:wrap; }
+.specimen-detail-editor h3,.specimen-detail-editor h4 { margin:0 0 6px; }
+.specimen-detail-editor h4 { margin-top:15px; font-size:.92rem; }
+.specimen-detail-editor p { margin:4px 0 10px; font-size:.83rem; color:var(--vadma-text-muted,#b5bcc5); }
+.specimen-detail-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr)); gap:10px; align-items:start; }
+.specimen-detail-field { min-width:0; display:grid; gap:5px; }
+.specimen-detail-field.wide { grid-column:1/-1; }
+.specimen-detail-field > label { display:grid; gap:5px; font-weight:700; font-size:.8rem; }
+.specimen-detail-field select,.specimen-detail-field > label > input,.specimen-detail-field textarea { width:100%; box-sizing:border-box; background:var(--vadma-input-bg,#1c2028); color:inherit; border:1px solid var(--vadma-border,#4a4d55); border-radius:8px; padding:8px; font:inherit; font-size:.85rem; }
+.specimen-detail-field textarea { resize:vertical; }
+.specimen-details-cell { min-width:88px; width:88px; }
+.specimen-details-cell button { padding:5px 8px; background:transparent; color:inherit; border:1px solid var(--vadma-border,#4a4d55); border-radius:7px; font:inherit; font-size:.75rem; cursor:pointer; }
+.specimen-details-cell button[aria-expanded=true] { border-color:var(--vadma-accent,#ff9f43); }
+.specimen-detail-summary { min-width:200px; max-width:400px; white-space:normal; overflow-wrap:anywhere; }
+
+.specimen-detail-backdrop { position:fixed; inset:0; z-index:100001; display:grid; place-items:center; padding:12px; background:#0008; }
+.specimen-detail-backdrop .specimen-detail-editor { width:min(830px,100%); max-height:min(85dvh,820px); overflow:auto; box-sizing:border-box; margin:0; }

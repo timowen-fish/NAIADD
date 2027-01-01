@@ -472,3 +472,32 @@
     min-width: 220px;
   }
 }
+
+.review-specimen-details { padding:8px; border-bottom:1px solid var(--vadma-border,#4a4d55); }
+.review-specimen-details summary { cursor:pointer; }
+.review-specimen-details p { white-space:pre-wrap; overflow-wrap:anywhere; font-size:.85rem; line-height:1.5; }
+.review-detail-pager { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:8px; }
+
+/* Release review uses the survey review components and spacing with its own accent. */
+.releaseReviewStep {
+  --vadma-accent:#bd74b4; --vadma-accent-soft:#efb9e4; --vadma-accent-contrast:#211524;
+}
+.releaseReviewStep .releaseReviewDefinitions { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr)); gap:12px; min-width:0; }
+.releaseReviewStep .reviewDefinition > strong { white-space:pre-wrap; }
+.releaseReviewStep .reviewMapPreview { isolation:isolate; }
+.releaseReviewStep .reviewMapPreview::before,.releaseReviewStep .reviewMapPreview::after { display:none; }
+.releaseReviewStep .reviewMapPreview > .leaflet-container { min-width:0; }
+.releaseReviewStep .releaseReviewMetrics { grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr)); }
+.releaseReviewStep .releaseReviewValidation { grid-column:1/-1; }
+.releaseReviewBatches { display:grid; gap:8px; }
+.releaseReviewBatch { padding:10px 12px; border:1px solid var(--vadma-border,#4a4d55); border-radius:12px; background:rgba(255,255,255,.035); }
+.releaseReviewBatch > summary { display:flex; align-items:center; justify-content:space-between; gap:12px; list-style:none; }
+.releaseReviewBatch > summary::-webkit-details-marker { display:none; }
+.releaseReviewBatch > summary > span { min-width:0; display:grid; gap:4px; overflow-wrap:anywhere; }
+.releaseReviewBatch > summary > span > small { color:var(--vadma-text-muted,#abb3bd); font-size:.78rem; }
+.releaseReviewBatch > summary > strong { flex:none; color:var(--vadma-accent-soft,#efb9e4); }
+.releaseReviewBatch > summary::after { content:"▾"; color:var(--vadma-accent-soft,#efb9e4); flex:none; }
+.releaseReviewBatch[open] > summary::after { transform:rotate(180deg); }
+.releaseReviewBatch[open] .releaseReviewDefinitions { border-top:1px solid var(--vadma-border,#4a4d55); margin-top:10px; padding-top:12px; }
+.releaseReviewPager button { padding:7px 11px; border:1px solid var(--vadma-border,#4a4d55); border-radius:9px; background:var(--vadma-input-bg,#20242b); color:var(--vadma-text,#f8fafc); font:inherit; cursor:pointer; }
+.releaseReviewPager button:disabled { opacity:.5; cursor:not-allowed; }

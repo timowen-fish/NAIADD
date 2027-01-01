@@ -1,5 +1,7 @@
 import { useRef, useState } from "react";
-import { IMPORT_HEADERS, parseDelimited, parseMusselSpreadsheet, type SpreadsheetRows } from "../../services/musselSpreadsheet";
+import { TEMPLATE_HEADERS, parseDelimited, parseMusselSpreadsheet, type SpreadsheetRows } from "../../services/musselSpreadsheet";
+import { useEntryReferenceData } from "../../hooks/useEntryReferenceData";
+import { reconcileImportedSpecies, measurementSummary } from "../../services/specimenDetailsModel";
 import type { MusselObservationTable } from "../../services/musselEntryModel";
 
 type Props = {
@@ -9,6 +11,7 @@ type Props = {
 };
 
 export default function MusselBulkImport({ siteID, onApply, disabled = false }: Props) {
+  const reference = useEntryReferenceData();
   const [open, setOpen] = useState(false);
   const [pasted, setPasted] = useState("");
   const [preview, setPreview] = useState<SpreadsheetRows | null>(null);
@@ -20,7 +23,7 @@ export default function MusselBulkImport({ siteID, onApply, disabled = false }: 
   const [mode, setMode] = useState<"append" | "replace">("append");
 
   function downloadTemplate() {
-    const url = URL.createObjectURL(new Blob(["\uFEFF" + IMPORT_HEADERS.join(",") + "\r\n"], { type: "text/csv;charset=utf-8" }));
+    const url = URL.createObjectURL(new Blob(["\uFEFF" + TEMPLATE_HEADERS.join(",") + "\r\n"], { type: "text/csv;charset=utf-8" }));
     const link = document.createElement("a");
     link.href = url; link.download = "NAIADD_Mussel_Specimen_Template.csv";
     document.body.appendChild(link); link.click(); link.remove();
@@ -54,23 +57,9 @@ export default function MusselBulkImport({ siteID, onApply, disabled = false }: 
         description = "Pasted spreadsheet range";
       }
       const parsed = parseMusselSpreadsheet(matrix, siteID);
-      // Match NAIADD's existing scientific-name catalogue when BOVA is blank.
-      // An unavailable catalogue must not discard provided BOVA values or rows.
-      try {
-        const response = await fetch("/data/species_list.json", { signal: AbortSignal.timeout(3000) });
-        if (response.ok) {
-          const raw: unknown = await response.json();
-          if (Array.isArray(raw)) {
-            const lookup = new Map<string, string>();
-            for (const record of raw) {
-              if (typeof record?.ScientificName === "string" && record.BOVA != null) lookup.set(record.ScientificName.trim().toLowerCase(), String(record.BOVA));
-            }
-            for (const row of parsed.rows) {
-              if (!row.BOVA) row.BOVA = lookup.get(String(row.ScientificName ?? "").trim().toLowerCase()) ?? "";
-            }
-          }
-        }
-      } catch { /* preserve the supplied data when offline */ }
+      // Check the complete batch against the same managed species table as
+      // manual entry. Never discard rows or silently substitute a new BOVA.
+      parsed.rows = reconcileImportedSpecies(parsed.rows,reference?.species??[]);
       setSource(description);
       setPreview(parsed);
     } catch (e) {
@@ -101,7 +90,7 @@ export default function MusselBulkImport({ siteID, onApply, disabled = false }: 
       <button type="button" className="musselImportButton" disabled={busy || disabled} onClick={() => setOpen(v => !v)}>{open ? "Hide Import" : "Import Excel / CSV"}</button>
     </div>
     {open && <div className="musselBulkBody">
-      <p>Use the first visible worksheet in an .xlsx workbook, or a CSV/TSV file. Include ScientificName and Quantity in the header row. Optional group, pass, effort and NAIADD specimen columns are in the template.</p>
+      <p>Use the first visible worksheet in an .xlsx workbook, or a CSV/TSV file. Include ScientificName and Quantity in the header row. Optional group, pass, effort and specimen detail columns are in the template. Scientific names and BOVA codes must match the NAIADD species reference table.</p>
       <div className="musselImportControls">
         <button type="button" className="musselImportButton" onClick={downloadTemplate}>Download CSV Template</button>
         <label className="musselImportButton">Choose Spreadsheet
@@ -113,15 +102,15 @@ export default function MusselBulkImport({ siteID, onApply, disabled = false }: 
         </label>
       </div>
       <label className="musselPasteLabel">Or paste cells from Excel (including the headers)
-        <textarea rows={3} value={pasted} disabled={busy || disabled} onChange={event => { setPasted(event.target.value); setPreview(null); }} placeholder="ScientificName    Quantity    Size    Condition…" />
+        <textarea rows={3} value={pasted} disabled={busy || disabled} onChange={event => { setPasted(event.target.value); setPreview(null); }} placeholder="ScientificName    Quantity    TotalLength    TotalWidth    Condition…" />
       </label>
       <button type="button" className="musselImportButton" disabled={busy || disabled || !pasted.trim()} onClick={() => void prepare()}>Preview Pasted Rows</button>
       {busy && <p role="status">Processing spreadsheet / saving draft…</p>}
       {preview && <div className="musselImportPreview">
         <strong>{source}</strong>
         <p>{preview.recordCount.toLocaleString()} rows · {preview.groupCount} groups · {preview.passCount} passes. First {Math.min(10, preview.recordCount)} rows shown; all valid rows will be imported.</p>
-        <div className="finalTableWrap"><table className="musselImportTable"><thead><tr><th>Group</th><th>Pass</th><th>Scientific Name</th><th>BOVA</th><th>Quantity</th><th>Size</th><th>Condition</th></tr></thead>
-          <tbody>{preview.rows.slice(0, 10).map((row, i) => <tr key={i}><td>{row.CustomRunName}</td><td>{row.SamplePass}</td><td>{row.ScientificName}</td><td>{row.BOVA}</td><td>{row.Quantity}</td><td>{row.Size}</td><td>{row.Condition}</td></tr>)}</tbody></table></div>
+        <div className="finalTableWrap"><table className="musselImportTable"><thead><tr><th>Group</th><th>Pass</th><th>Scientific Name</th><th>BOVA</th><th>Quantity</th><th>Measurements</th><th>Condition</th></tr></thead>
+          <tbody>{preview.rows.slice(0, 10).map((row, i) => <tr key={i}><td>{row.CustomRunName}</td><td>{row.SamplePass}</td><td>{row.ScientificName}</td><td>{row.BOVA}</td><td>{row.Quantity}</td><td>{measurementSummary(row)||"—"}</td><td>{row.Condition}</td></tr>)}</tbody></table></div>
         {preview.rows.some(row => !row.BOVA && row.ScientificName !== "No Specimen") && <p>Some scientific names have no BOVA value. Review these records before submitting.</p>}
         <label><input type="radio" name="musselImportMode" value="append" checked={mode === "append"} onChange={() => setMode("append")} disabled={busy || disabled} /> Append to matching groups/passes</label>
         <label><input type="radio" name="musselImportMode" value="replace" checked={mode === "replace"} onChange={() => setMode("replace")} disabled={busy || disabled} /> Replace current specimen grid</label>

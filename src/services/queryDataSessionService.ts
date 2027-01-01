@@ -64,6 +64,7 @@ export type AppliedQueryData = {
   releaseRecords: AppliedReleaseRecord[];
   appliedAt: string;
   productionRevision?: string;
+  releaseSource?: "hosted";
 };
 
 export type SavedQueryData = {
@@ -547,6 +548,7 @@ export function saveAppliedQueryData(
     releaseRecords,
     appliedAt: new Date().toISOString(),
     productionRevision: getProductionRevision(),
+    ...(session.dataSources.includes("release") ? {releaseSource:"hosted" as const} : {}),
   };
 
   try {
@@ -570,7 +572,8 @@ export function loadAppliedQueryData(): AppliedQueryData | null {
 
     const candidate = JSON.parse(stored) as Partial<AppliedQueryData>;
     if (!candidate || typeof candidate !== "object") return null;
-    if (normalizeSession(candidate.session).dataSources.includes("survey") && candidate.productionRevision !== getProductionRevision()) return null;
+    if (!candidate.productionRevision || candidate.productionRevision !== getProductionRevision()) return null;
+    if (normalizeSession(candidate.session).dataSources.includes("release") && candidate.releaseSource !== "hosted") return null;
 
     return {
       session: normalizeSession(candidate.session),
@@ -582,6 +585,7 @@ export function loadAppliedQueryData(): AppliedQueryData | null {
           )
         : [],
       productionRevision: candidate.productionRevision,
+      releaseSource: candidate.releaseSource,
       appliedAt:
         typeof candidate.appliedAt === "string"
           ? candidate.appliedAt
@@ -594,7 +598,7 @@ export function loadAppliedQueryData(): AppliedQueryData | null {
 }
 
 
-// Saved query definitions are untouched. Only applied survey results must be
+// Saved query definitions are untouched. Applied results from either database must be
 // reapplied after the production revision changes.
 if (typeof window !== "undefined") {
   let revision=getProductionRevision();

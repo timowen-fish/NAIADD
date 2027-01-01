@@ -1,3 +1,5 @@
+import { SPECIMEN_DETAIL_FIELDS, DIMENSION_FIELDS, dimensionEdit, isDimensionField, measurementValue, extractSpecimenDetails, type SpecimenDetails } from "./specimenDetailsModel.ts";
+
 // Shared biological grid model for all three NAIADD entry methods.
 // No React or network dependencies: complete row arrays remain authoritative.
 export type MusselStandardRow = {
@@ -9,7 +11,7 @@ export type MusselStandardRow = {
   Condition: string;
   QualAbundance: string;
   SpecimenNotes: string;
-};
+} & SpecimenDetails;
 export type MusselField = keyof MusselStandardRow;
 export type MusselObservationTable = Partial<MusselStandardRow> & {
   SiteID?: string;
@@ -27,7 +29,30 @@ export const PREVIEW_PAGE_SIZE = 100;
 export const MAX_IMPORT_ROWS = 20_000;
 export const MUSSEL_FIELDS: MusselField[] = [
   "ScientificName", "BOVA", "Quantity", "Size", "SexMaturity", "Condition", "QualAbundance", "SpecimenNotes",
+  ...SPECIMEN_DETAIL_FIELDS,
 ];
+
+// Regular observation columns stay compact. The separate measurement group
+// can be shown/hidden without changing row data. Retired taxon and original
+// Size/type fields remain in MUSSEL_FIELDS for old drafts and spreadsheets.
+export const MUSSEL_GRID_FIELDS: MusselField[] = [
+  "ScientificName", "Quantity", "Condition", "SexMaturity", "QualAbundance",
+  "SpecimenNotes", "BOVA", "SpecimenHabitat", "SpecimenMethod", "SpecimenReproduction",
+  "SpecimenTagged", "SpecimenIdentifiedBy", "SpecimenStorageLocation", "SpecimenSurveyScore",
+];
+export const MUSSEL_MEASUREMENT_FIELDS: MusselField[] = [
+  ...DIMENSION_FIELDS, "MeasurementClass", "MeasurementNotes",
+];
+export const MUSSEL_LEGACY_MEASUREMENT_FIELDS: MusselField[] = ["Size","MeasurementType"];
+export function visibleMusselFields(base:readonly MusselField[], showMeasurements:boolean, showLegacy:boolean):MusselField[] {
+  if(!showMeasurements)return [...base];
+  const index=Math.min(3,base.length);
+  return [...base.slice(0,index),...MUSSEL_MEASUREMENT_FIELDS,
+    ...(showLegacy?MUSSEL_LEGACY_MEASUREMENT_FIELDS:[]),...base.slice(index)];
+}
+export function musselCellValue(row:MusselStandardRow,field:MusselField):string|number|null|undefined {
+  return isDimensionField(field)?measurementValue(row,field):row[field];
+}
 
 export function emptyMusselRow(): MusselStandardRow {
   return { BOVA: "", ScientificName: "", Quantity: null, Size: "", SexMaturity: "", Condition: "", QualAbundance: "", SpecimenNotes: "" };
@@ -86,7 +111,7 @@ export function updateMusselField(
 ): MusselStandardRow[] {
   const old = rows[index];
   if (!old) return rows;
-  const updated = { ...old, [field]: value } as MusselStandardRow;
+  const updated = { ...old, ...(isDimensionField(field)?dimensionEdit(old,field,String(value??"")):{[field]:value}) } as MusselStandardRow;
   if (field === "ScientificName" && typeof value === "string") {
     // Do not zero an imported BOVA on a no-op blur or a reference-list outage.
     if (value.trim().toLowerCase() !== old.ScientificName.trim().toLowerCase()) updated.BOVA = bova ?? "";
@@ -103,10 +128,10 @@ export function fillMusselColumn(rows: MusselStandardRow[], source: number, targ
   if (!Number.isInteger(source) || !Number.isInteger(target) || source < 0 ||
     target <= source || target >= rows.length || field === "BOVA") return rows;
   const from = rows[source];
-  if (!from || from[field] === null || String(from[field]).trim() === "") return rows;
+  if (!from || String(musselCellValue(from,field) ?? "").trim() === "") return rows;
   const next = rows.slice();
   for (let i = source + 1; i <= target; i++) {
-    const row = { ...rows[i], [field]: from[field] } as MusselStandardRow;
+    const row = { ...rows[i], ...(isDimensionField(field)?dimensionEdit(rows[i],field,String(musselCellValue(from,field)??"")):{[field]:from[field]}) } as MusselStandardRow;
     if (field === "ScientificName") {
       row.BOVA = from.BOVA;
       if (row.Quantity === null) row.Quantity = 1;
@@ -132,6 +157,7 @@ export function rowFromDraft(row: MusselObservationTable): MusselStandardRow {
     BOVA: text(row.BOVA), ScientificName: text(row.ScientificName), Quantity: numberOrNull(row.Quantity),
     Size: text(row.Size), SexMaturity: text(row.SexMaturity), Condition: text(row.Condition),
     QualAbundance: text(row.QualAbundance), SpecimenNotes: text(row.SpecimenNotes),
+    ...extractSpecimenDetails(row),
   };
 }
 export function emptyPass(passNumber = 1): PassData { return { passNumber, effort: null, mussels: [] }; }

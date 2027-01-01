@@ -1,3 +1,4 @@
+import { assertReleaseSnapshot, type ReleaseSnapshot } from "./releaseSnapshotModel.ts";
 // The immutable production overlay contains ONLY server-published data and
 // shared registered sites. Private draft/delivery locations are never placed here.
 import type { PublishedDeltaIndex, PublishedDeltaMetadata } from "./publishedDeltaService";
@@ -12,6 +13,7 @@ export type ProductionOverlay = {
   index: PublishedDeltaIndex;
   deltas: PublishedRows[];
   registeredSites: DataRow[];
+  release?: ReleaseSnapshot;
 };
 
 export function deltaSignature(index: PublishedDeltaIndex): string {
@@ -36,6 +38,7 @@ export function assertOverlay(value: unknown, version: string, hmac: string, ind
       !Array.isArray(p.deltas) || !Array.isArray(p.registeredSites))
     throw new Error("Published-data cache does not match this snapshot.");
   validateActiveIndex(p.index);
+  if (p.release !== undefined) assertReleaseSnapshot(p.release);
   const entries = new Map(p.index.activeDeltas.map(d => [d.deltaId, d]));
   if (p.deltas.length !== entries.size || new Set(p.deltas.map(d => d.deltaId)).size !== entries.size ||
       p.deltas.some(d => {

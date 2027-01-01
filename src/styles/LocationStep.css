@@ -253,7 +253,7 @@
   -webkit-backdrop-filter: blur(18px) saturate(150%);
 }
 
-.choiceCard h2 {
+.choiceCard h3 {
   margin: 0 0 10px 0;
   max-width: 520px;
 
@@ -349,7 +349,7 @@
     font-size: 27px;
   }
 
-  .choiceCard h2 {
+  .choiceCard h3 {
     font-size: 1.35rem;
   }
 
@@ -512,3 +512,50 @@
     margin-left: 0;
   }
 }
+
+
+/* Compact, color-coded data destinations. Scoped to the choice page. */
+.locationChoicePage .stepHeader { padding:13px 18px; border-radius:18px; }
+.locationChoicePage .stepIcon { width:44px; height:44px; font-size:22px; border-radius:14px; }
+.locationChoicePage .stepHeader h1 { font-size:clamp(1.25rem,2vw,1.6rem); }
+.location-kind-group {
+  --kind-color:var(--vadma-accent-soft,#ffd29a);
+  margin-top:12px; padding:10px; border:1px solid color-mix(in srgb,var(--kind-color) 28%,transparent);
+  border-radius:18px; background:var(--vadma-card-bg,rgba(27,31,39,.75));
+}
+.location-kind-group.release { --kind-color:#efb9e4; }
+.location-kind-heading { margin:0 0 8px; padding:2px 4px; text-align:center; }
+.location-kind-heading h2 { margin:0; color:var(--kind-color); font-size:1.12rem; font-weight:850; }
+.location-kind-heading p { margin:3px 0 0; color:var(--kind-color); font-size:.82rem; }
+.location-kind-group .choiceGrid { gap:10px; grid-template-columns:repeat(2,minmax(0,1fr)); }
+.location-kind-group .choiceCard { min-height:130px; border-radius:13px; }
+.location-kind-group .choiceCardOverlay {
+  min-height:inherit; padding:12px; box-sizing:border-box;
+  display:grid; grid-template-columns:42px minmax(0,1fr); align-content:center;
+  align-items:center; column-gap:12px; row-gap:5px; text-align:left;
+  background:linear-gradient(90deg,rgba(12,15,22,.88),rgba(12,15,22,.62)),
+    radial-gradient(circle at top left,color-mix(in srgb,var(--kind-color) 24%,transparent),transparent 20rem);
+}
+.location-kind-group .choiceIcon {
+  grid-column:1; grid-row:1/4; width:42px; height:42px; margin:0;
+  border-radius:12px; font-size:22px; color:var(--kind-color);
+}
+.location-kind-group .choiceCardOverlay h3 { grid-column:2; margin:0; color:var(--kind-color); font-size:clamp(1rem,1.4vw,1.25rem); }
+.location-kind-group .choiceCardOverlay p { grid-column:2; margin:0; color:var(--kind-color); font-size:.82rem; line-height:1.35; }
+.location-kind-group .choiceCardOverlay span {
+  grid-column:2; margin:2px 0 0; padding:4px 9px; color:var(--kind-color);
+  background:rgba(10,13,19,.58); border-color:color-mix(in srgb,var(--kind-color) 50%,transparent);
+  font-size:.73rem; box-shadow:none;
+}
+.location-kind-group .choiceCard:disabled { opacity:.5; cursor:not-allowed; transform:none; }
+@media(max-width:640px) {
+  .location-kind-group .choiceGrid { grid-template-columns:minmax(0,1fr); }
+  .location-kind-group .choiceCard { min-height:112px; }
+}
+.location-kind-banner {
+  margin: 0 0 12px; width: fit-content; padding: 6px 12px; border-radius: 10px;
+  font-size: .84rem; font-weight: 850; color: var(--vadma-accent-soft,#ffd29a);
+  border: 1px solid var(--vadma-border,rgba(255,255,255,.14));
+}
+.location-kind-banner.release { color: #efb9e4; }
+.location-kind-lock { font-size: .82rem; color:var(--kind-color); }

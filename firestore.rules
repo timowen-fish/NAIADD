@@ -29,7 +29,7 @@ service cloud.firestore {
         ];
     }
 
-    function isReturnedRevisionUpdate(submissionId) {
+    function isReturnedRevisionUpdate(submissionId, release) {
       let old = resource.data;
       let next = request.resource.data;
       let count = old.history.size();
@@ -45,7 +45,7 @@ service cloud.firestore {
         && old.metadata.revision >= 1
         && next.metadata.revision == old.metadata.revision + 1
         && next.metadata.status == "Queued"
-        && next.metadata.specimenFormType in ["standard_mussel", "quads", "musselrama"]
+        && (release ? (old.metadata.recordKind == "release" && next.metadata.recordKind == "release" && next.metadata.specimenFormType == "release_batch" && next.payload.survey.keys().hasAll(["Release Date", "Release Crew"]) && next.payload.specimens.size() > 0) : (next.metadata.specimenFormType in ["standard_mussel", "quads", "musselrama"] && next.metadata.get("recordKind", "survey") == "survey" && !next.payload.survey.keys().hasAny(["Release Date"])))
         && next.metadata.queuedAt is string
         && next.metadata.lastResubmittedAt is string
         && next.metadata.approvedAt == null
@@ -204,6 +204,8 @@ service cloud.firestore {
         ])
         && request.resource.data.metadata.ownerUid == request.auth.uid
         && request.resource.data.metadata.submittedByUid == request.auth.uid
+        && request.resource.data.metadata.get("recordKind", "survey") == "survey"
+        && !request.resource.data.payload.survey.keys().hasAny(["Release Date"])
         && request.resource.data.metadata.specimenFormType in [
           "standard_mussel",
           "quads",
@@ -218,7 +220,48 @@ service cloud.firestore {
         && request.resource.data.processing.businessStatus == "Queued"
         && request.resource.data.processing.processingState == "Pending";
 
-      allow update: if isActiveAdmin() || isReturnedRevisionUpdate(submissionId);
+      allow update: if isActiveAdmin() || isReturnedRevisionUpdate(submissionId, false);
+      allow delete: if isActiveAdmin();
+    }
+
+    match /releaseSubmissions/{submissionId} {
+      allow read:
+        if isActiveAdmin()
+        || (
+          isSignedIn()
+          && resource.data.metadata.ownerUid == request.auth.uid
+        );
+
+      allow create:
+        if isActiveSubmitter()
+        && request.resource.data.schemaVersion == 1
+        && request.resource.data.keys().hasAll([
+          "schemaVersion",
+          "metadata",
+          "payload",
+          "processing",
+          "history"
+        ])
+        && request.resource.data.metadata.ownerUid == request.auth.uid
+        && request.resource.data.metadata.submittedByUid == request.auth.uid
+        && request.resource.data.metadata.recordKind == "release"
+        && request.resource.data.metadata.specimenFormType == "release_batch"
+        && request.resource.data.metadata.submissionId == submissionId
+        && request.resource.data.metadata.revision == 1
+        && request.resource.data.payload.location is map
+        && request.resource.data.payload.survey is map
+        && request.resource.data.payload.survey.keys().hasAll(["Release Date", "Release Crew"])
+        && request.resource.data.payload.keys().hasAll([
+          "location",
+          "survey",
+          "specimens"
+        ])
+        && request.resource.data.payload.specimens is list
+        && request.resource.data.payload.specimens.size() > 0
+        && request.resource.data.processing.businessStatus == "Queued"
+        && request.resource.data.processing.processingState == "Pending";
+
+      allow update: if isActiveAdmin() || isReturnedRevisionUpdate(submissionId, true);
       allow delete: if isActiveAdmin();
     }
 
@@ -233,6 +276,21 @@ service cloud.firestore {
     }
 
     match /deltaIndex/{documentId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isActiveAdmin();
+    }
+
+    match /publishedReleaseDeltas/{deltaId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isActiveAdmin();
+
+      match /{document=**} {
+        allow read: if isSignedIn();
+        allow create, update, delete: if isActiveAdmin();
+      }
+    }
+
+    match /releaseDeltaIndex/{documentId} {
       allow read: if isSignedIn();
       allow create, update, delete: if isActiveAdmin();
     }

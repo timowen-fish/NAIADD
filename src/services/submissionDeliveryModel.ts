@@ -1,3 +1,5 @@
+import { assertSubmissionRoute, databaseRoute } from "./submissionRoute.ts";
+import type { RecordKind } from "../types/surveySession.ts";
 import type { SurveySubmission } from "../types/submission";
 
 export type DeliveryRecord = {
@@ -25,8 +27,8 @@ export function cleanJson(value: unknown): unknown {
   throw new Error("Survey contains a value that cannot be stored as JSON.");
 }
 
-export async function deliveryId(uid: string, collectionId: string): Promise<string> {
-  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([uid, collectionId])));
+export async function deliveryId(uid: string, collectionId: string, kind: RecordKind = "survey"): Promise<string> {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(kind === "release" ? [uid, collectionId, kind] : [uid, collectionId])));
   return "SUB_NAIADD_" + Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
 }
 
@@ -36,6 +38,7 @@ export function sameSurvey(a: SurveySubmission, b: SurveySubmission): boolean {
     a.metadata.submittedByUid === b.metadata.submittedByUid &&
     a.metadata.collectionId === b.metadata.collectionId &&
     a.metadata.specimenFormType === b.metadata.specimenFormType &&
+    (a.metadata.recordKind ?? "survey") === (b.metadata.recordKind ?? "survey") &&
     JSON.stringify(cleanJson(a.payload)) === JSON.stringify(cleanJson(b.payload));
   } catch { return false; }
 }
@@ -93,11 +96,12 @@ function firestoreFields(value: Record<string, unknown>): Record<string, unknown
   return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, firestoreValue(v)]));
 }
 
-export function createCommitBody(projectId: string, submission: SurveySubmission) {
+export function createCommitBody(projectId: string, submission: SurveySubmission, kind: RecordKind = "survey") {
+  assertSubmissionRoute(submission, kind);
   if (!/^SUB_NAIADD_[a-f0-9]{64}$/.test(submission.metadata.submissionId)) throw new Error("Invalid submission ID.");
   return { writes: [{
     update: {
-      name: `projects/${projectId}/databases/(default)/documents/submissions/${submission.metadata.submissionId}`,
+      name: `projects/${projectId}/databases/(default)/documents/${databaseRoute(kind).submissions}/${submission.metadata.submissionId}`,
       fields: firestoreFields(cleanJson(submission) as Record<string, unknown>),
     },
     currentDocument: { exists: false },

@@ -48,6 +48,7 @@ import "leaflet/dist/leaflet.css";
 
 import {
   getCachedSnapshotMetadata,
+  getProductionRevision,
   readProductionRows,
 } from "../services/snapshotService";
 import {
@@ -66,7 +67,7 @@ import {
   type QueryDataSource,
 } from "../services/queryDataSessionService";
 import {
-  loadBrianReleaseRecords,
+  loadSynchronizedReleaseRecords,
   type DistributionRecord,
 } from "../services/distributionService";
 import "../styles/QueryDataPage.css";
@@ -954,18 +955,19 @@ function buildReleaseCollectionPoints(records: DistributionRecord[]): Collection
     const surveyDate = date && !Number.isNaN(date.getTime()) ? toDateInputValue(date) : "";
     const releaseId = `release:${record.id}`;
     const siteName =
-      toText(getValue(raw, ["SiteName", "ReleaseSite", "ReleaseLocation", "Location", "LocDescription", "Site"])) ||
+      toText(getValue(raw, ["SiteName", "Release Site Location", "ReleaseSite", "ReleaseLocation", "Location", "LocDescription", "Site"])) ||
       toText(getValue(raw, ["Waterbody", "Stream", "River"])) ||
       "Release location";
     const waterbody =
-      toText(getValue(raw, ["Waterbody", "ReleaseWaterbody", "Stream", "River", "SiteName", "Location"])) ||
+      toText(getValue(raw, ["Waterbody", "Release River", "ReleaseWaterbody", "Stream", "River", "SiteName", "Location"])) ||
       siteName;
     const surveyors = splitValues(
-      getValue(raw, ["Collectors", "Collector", "ReleasedBy", "ReleaseBy", "Personnel", "Surveyor"]),
+      getValue(raw, ["Surveyors", "Release Crew", "Collectors", "Collector", "ReleasedBy", "ReleaseBy", "Personnel", "Surveyor"]),
     );
-    const surveyTypes = splitValues(
-      getValue(raw, ["SamplingMethod", "SurveyType", "ReleaseType", "Method"]),
-    );
+    const surveyTypes = [...new Set([
+      ...splitValues(getValue(raw, ["Release Method", "ReleaseMethod", "SamplingMethod", "SurveyType", "Method"])),
+      ...splitValues(getValue(raw, ["Release Type", "ReleaseType"])),
+    ])];
     const equipment = splitValues(
       getValue(raw, ["Equip", "Equipment", "Gear", "GearType"]),
     );
@@ -990,10 +992,10 @@ function buildReleaseCollectionPoints(records: DistributionRecord[]): Collection
       ),
       taxa: splitValues(getValue(raw, ["Taxa", "Taxon", "TaxaSurveyed"])).length > 0
         ? splitValues(getValue(raw, ["Taxa", "Taxon", "TaxaSurveyed"]))
-        : ["Aquatic Snail", "Clam", "Limpet", "Mussel"],
+        : ["Mussel"],
       species: record.scientificName ? [record.scientificName] : [],
       surveyors,
-      projects: record.project && record.project !== "Unknown" ? [record.project] : [],
+      projects: record.project && record.project !== "Unknown" ? splitValues(record.project) : [],
       targetSpecies,
       surveyTypes,
       equipment,
@@ -1979,17 +1981,12 @@ export default function QueryDataPage() {
     useState<QueryDataCoordinate | null>(null);
   const [areaDragCurrent, setAreaDragCurrent] =
     useState<QueryDataCoordinate | null>(null);
-  const [surveyCollectionPoints, setSurveyCollectionPoints] = useState<CollectionMapPoint[]>([]);
+  const [surveyCollectionPoints, setSurveyCollectionPoints] = useState<CollectionMapPoint[]>(() => hasReusableCollectionCache ? cachedCollectionPoints ?? [] : []);
   const [releaseCollectionPoints, setReleaseCollectionPoints] = useState<CollectionMapPoint[]>([]);
   const [releaseRecords, setReleaseRecords] = useState<DistributionRecord[]>([]);
-  const [releaseIndexReady,setReleaseIndexReady]=useState(false);
-  const [collectionPoints, setCollectionPoints] = useState<
-    CollectionMapPoint[]
-  >(() =>
-    hasReusableCollectionCache
-      ? cachedCollectionPoints ?? []
-      : [],
-  );
+  const [releaseLoadedRevision,setReleaseLoadedRevision]=useState<string|null>(null);
+  const [releaseLoadError,setReleaseLoadError]=useState("");
+  const releaseIndexReady=releaseLoadedRevision!==null && releaseLoadedRevision===snapshotCacheKey;
   const [initialSitePoints, setInitialSitePoints] = useState<
     InitialSiteMapPoint[]
   >([]);
@@ -1998,6 +1995,7 @@ export default function QueryDataPage() {
     CollectionMapPoint[]
   >([]);
   const [loadedRevision, setLoadedRevision] = useState(snapshotCacheKey);
+  const [appliedRevision,setAppliedRevision]=useState<string|null>(null);
   const [queryIndexReady, setQueryIndexReady] = useState(
     hasReusableCollectionCache,
   );
@@ -2009,6 +2007,20 @@ export default function QueryDataPage() {
       ? `${(cachedCollectionPoints?.length ?? 0).toLocaleString()} unique mapped collections restored.`
       : "Waiting for the cached snapshot.",
   );
+  const surveyIndexReady=queryIndexReady && loadedRevision===snapshotCacheKey;
+  const collectionPoints=useMemo(()=>{
+    const points:CollectionMapPoint[]=[];
+    if(dataSources.includes("survey") && surveyIndexReady)points.push(...surveyCollectionPoints);
+    if(dataSources.includes("release") && releaseIndexReady)points.push(...releaseCollectionPoints);
+    return points.filter(point=>pointMatchesTaxa(point,taxaOptions));
+  },[dataSources,surveyIndexReady,releaseIndexReady,surveyCollectionPoints,releaseCollectionPoints,taxaOptions]);
+  const sourcesReady=dataSources.length>0 &&
+    (!dataSources.includes("survey") || surveyIndexReady) &&
+    (!dataSources.includes("release") || releaseIndexReady);
+  const displayMapState:MapLoadState=dataSources.includes("survey") ? mapLoadState :
+    dataSources.includes("release") ? releaseLoadError ? "error" : releaseIndexReady ? "ready" : "loading" : "empty";
+  const displayMapStatus=dataSources.includes("survey") ? mapStatus :
+    dataSources.includes("release") ? releaseLoadError || (releaseIndexReady ? "Release Database sites loaded." : "Loading synchronized Release Database…") : "Select a database.";
   const baseSiteNames = useMemo(
     () =>
       [...new Set(collectionPoints.map((point) => point.siteName))]
@@ -2235,25 +2247,22 @@ export default function QueryDataPage() {
 
   useEffect(() => {
     let cancelled = false;
-    void loadBrianReleaseRecords()
+    setReleaseLoadedRevision(null);
+    setReleaseLoadError("");
+    setReleaseRecords([]);
+    setReleaseCollectionPoints([]);
+    void loadSynchronizedReleaseRecords()
       .then((records) => {
-        if (cancelled) return;
+        if (cancelled || getProductionRevision()!==snapshotCacheKey) return;
         setReleaseRecords(records);
         setReleaseCollectionPoints(buildReleaseCollectionPoints(records));
-        setReleaseIndexReady(true);
+        setReleaseLoadedRevision(snapshotCacheKey);
       })
       .catch((error) => {
-        if (!cancelled) console.error("Unable to load Brian Release Database for Query Data.", error);
+        if (!cancelled) setReleaseLoadError(error instanceof Error ? error.message : "Release Database read failed.");
       });
     return () => { cancelled = true; };
-  }, []);
-
-  useEffect(() => {
-    const next: CollectionMapPoint[] = [];
-    if (dataSources.includes("survey")) next.push(...surveyCollectionPoints);
-    if (dataSources.includes("release")) next.push(...releaseCollectionPoints);
-    setCollectionPoints(next.filter((point) => pointMatchesTaxa(point, taxaOptions)));
-  }, [dataSources, releaseCollectionPoints, surveyCollectionPoints, taxaOptions]);
+  }, [snapshotCacheKey]);
 
   const areaAndDateFilteredPoints = useMemo(() => {
     if (invalidDateRange) return [];
@@ -2518,7 +2527,7 @@ export default function QueryDataPage() {
     });
   }
 
-  const appliedFilteredPoints = appliedMapPoints;
+  const appliedFilteredPoints = appliedRevision===snapshotCacheKey ? appliedMapPoints : [];
 
   const displayedMapPoints = hasAppliedMapQuery
     ? [
@@ -2531,7 +2540,7 @@ export default function QueryDataPage() {
         ...(dataSources.includes("survey")
           ? initialSitePoints.filter((point) => pointMatchesTaxa(point, taxaOptions))
           : []),
-        ...(dataSources.includes("release")
+        ...(dataSources.includes("release") && releaseIndexReady
           ? aggregateReleasePointsForMap(
               releaseCollectionPoints.filter((point) =>
                 pointMatchesTaxa(point, taxaOptions),
@@ -2544,7 +2553,9 @@ export default function QueryDataPage() {
     hasAppliedMapQuery ? shouldFitAppliedPoints : false;
 
   useEffect(() => {
-    if (mapLoadState !== "ready" || !hasAppliedMapQuery || !queryIndexReady || loadedRevision !== snapshotCacheKey) return;
+    if (!hasAppliedMapQuery || appliedRevision!==snapshotCacheKey || getProductionRevision()!==snapshotCacheKey ||
+        (appliedQuerySession.dataSources.includes("survey") && !surveyIndexReady) ||
+        (appliedQuerySession.dataSources.includes("release") && !releaseIndexReady)) return;
 
     const surveyIDs = appliedFilteredPoints
       .filter((point) => point.source === "survey")
@@ -2564,10 +2575,10 @@ export default function QueryDataPage() {
     appliedFilteredPoints,
     appliedQuerySession,
     hasAppliedMapQuery,
-    mapLoadState,
     releaseRecords,
-    queryIndexReady,
-    loadedRevision,
+    surveyIndexReady,
+    releaseIndexReady,
+    appliedRevision,
     snapshotCacheKey,
   ]);
 
@@ -2686,8 +2697,7 @@ export default function QueryDataPage() {
   function applyQueryToMap() {
     if (
       invalidDateRange ||
-      (dataSources.includes("survey") && (!snapshotAvailable || !queryIndexReady || loadedRevision !== snapshotCacheKey)) ||
-      dataSources.length === 0
+      !sourcesReady || getProductionRevision()!==snapshotCacheKey
     ) {
       return;
     }
@@ -2697,12 +2707,13 @@ export default function QueryDataPage() {
 
     setAppliedQuerySession(nextSession);
     setAppliedMapPoints(nextPoints);
+    setAppliedRevision(snapshotCacheKey);
     setHasAppliedMapQuery(true);
     setShouldFitAppliedPoints(true);
   }
 
   function refineQueryToSite(point: CollectionMapPoint): void {
-    if (dataSources.includes("survey") && (!snapshotAvailable || !queryIndexReady || loadedRevision !== snapshotCacheKey)) {
+    if (!sourcesReady || getProductionRevision()!==snapshotCacheKey) {
       return;
     }
 
@@ -2715,6 +2726,7 @@ export default function QueryDataPage() {
     applyQuerySession(nextSession);
     setAppliedQuerySession(nextSession);
     setAppliedMapPoints(nextPoints);
+    setAppliedRevision(snapshotCacheKey);
     setHasAppliedMapQuery(true);
     setShouldFitAppliedPoints(true);
     setIsSiteFilterCollapsed(true);
@@ -3167,8 +3179,7 @@ export default function QueryDataPage() {
           <span className="query-data-eyebrow">Reports</span>
           <h1>Query Data</h1>
           <p>
-            Build and review queries against the cached NAIADD production
-            snapshot.
+            Build and review queries against the synchronized Survey and Release databases.
           </p>
         </div>
       </header>
@@ -3184,12 +3195,13 @@ export default function QueryDataPage() {
         </div>
 
         <div className="query-data-snapshot-copy">
-          <span>NAIADD Production Database</span>
+          <span>NAIADD Production Databases</span>
           <strong>
             {snapshotAvailable
               ? "Locally synchronized production data is available."
               : "No cached NAIADD production snapshot is available."}
           </strong>
+          <small>Release Database: {releaseIndexReady ? "Ready" : releaseLoadError ? releaseLoadError : "Loading…"}</small>
         </div>
 
         <div className="query-data-snapshot-stats">
@@ -3346,9 +3358,8 @@ export default function QueryDataPage() {
               className="query-data-apply-button"
               onClick={applyQueryToMap}
               disabled={
-                !snapshotAvailable ||
-                invalidDateRange ||
-                mapLoadState !== "ready"
+                !sourcesReady ||
+                invalidDateRange
               }
             >
               <Play size={19} fill="currentColor" />
@@ -3359,7 +3370,9 @@ export default function QueryDataPage() {
                 queryHasUnappliedChanges ? "pending" : "applied"
               }`}
             >
-              {queryHasUnappliedChanges
+              {!sourcesReady
+                ? "Waiting for the selected databases to finish loading."
+                : queryHasUnappliedChanges
                 ? "Filter changes are staged. The current map has not changed."
                 : "Filter changes are staged. The map changes only after Apply Query to Map is selected."}
             </span>
@@ -4455,7 +4468,7 @@ export default function QueryDataPage() {
           </div>
 
           <div className="query-data-map-shell">
-            {mapLoadState === "loading" ? (
+            {displayMapState === "loading" ? (
               <div className="query-data-map-message">
                 <LoaderCircle
                   className="query-data-spinner"
@@ -4463,18 +4476,18 @@ export default function QueryDataPage() {
                   aria-hidden="true"
                 />
                 <strong>Loading Query Data map</strong>
-                <span>{mapStatus}</span>
+                <span>{displayMapStatus}</span>
               </div>
-            ) : mapLoadState === "error" ||
-              mapLoadState === "empty" ? (
+            ) : displayMapState === "error" ||
+              displayMapState === "empty" ? (
               <div className="query-data-map-message">
                 <MapPin size={30} aria-hidden="true" />
                 <strong>
-                  {mapLoadState === "error"
+                  {displayMapState === "error"
                     ? "Map data unavailable"
                     : "No mapped collections"}
                 </strong>
-                <span>{mapStatus}</span>
+                <span>{displayMapStatus}</span>
               </div>
             ) : (
               <MapContainer
@@ -4834,7 +4847,7 @@ export default function QueryDataPage() {
                         <button
                           type="button"
                           className="query-data-popup-refine-button"
-                          disabled={!queryIndexReady}
+                          disabled={!sourcesReady}
                           onClick={() => refineQueryToSite(point)}
                         >
                           <Target size={14} aria-hidden="true" />
@@ -4945,7 +4958,7 @@ export default function QueryDataPage() {
                         <button
                           type="button"
                           className="query-data-popup-refine-button"
-                          disabled={!queryIndexReady}
+                          disabled={!sourcesReady}
                           onClick={() => refineQueryToSite(point)}
                         >
                           <Target size={14} aria-hidden="true" />
@@ -4959,7 +4972,7 @@ export default function QueryDataPage() {
               </MapContainer>
             )}
 
-            {mapLoadState === "ready" && (
+            {displayMapState === "ready" && (
               <button
                 type="button"
                 className="query-data-map-refresh-button"
@@ -4971,7 +4984,7 @@ export default function QueryDataPage() {
               </button>
             )}
 
-            {mapLoadState === "ready" &&
+            {displayMapState === "ready" &&
               !isDrawingArea &&
               hasAppliedMapQuery &&
               appliedFilteredPoints.length === 0 && (
@@ -4987,13 +5000,13 @@ export default function QueryDataPage() {
           </div>
 
           <p className="query-data-map-status" aria-live="polite">
-            {mapLoadState === "ready"
+            {displayMapState === "ready"
               ? hasAppliedMapQuery
                 ? `${appliedFilteredPoints.length.toLocaleString()} of ${collectionPoints.length.toLocaleString()} mapped collections shown.`
-                : queryIndexReady
-                  ? `${initialSitePoints.length.toLocaleString()} mapped sites shown. Build filters, then select Apply Query to Map.`
-                  : `${initialSitePoints.length.toLocaleString()} mapped sites shown. Preparing query filters in the background...`
-              : mapStatus}
+                : sourcesReady
+                  ? `${displayedMapPoints.length.toLocaleString()} mapped sites shown. Build filters, then select Apply Query to Map.`
+                  : `${displayedMapPoints.length.toLocaleString()} mapped sites shown. Preparing query filters in the background...`
+              : displayMapStatus}
           </p>
         </section>
       </div>
@@ -5008,7 +5021,7 @@ export default function QueryDataPage() {
             ? "Filter changes are ready to apply."
             : hasAppliedMapQuery
               ? `${appliedFilteredPoints.length.toLocaleString()} collections shown.`
-              : `${initialSitePoints.length.toLocaleString()} sites shown.`}
+              : `${displayedMapPoints.length.toLocaleString()} sites shown.`}
         </span>
 
         <button
@@ -5016,10 +5029,8 @@ export default function QueryDataPage() {
           className="query-data-apply-button"
           onClick={applyQueryToMap}
           disabled={
-            !snapshotAvailable ||
-            invalidDateRange ||
-            mapLoadState !== "ready" ||
-            !queryIndexReady
+            !sourcesReady ||
+            invalidDateRange
           }
         >
           <Play size={19} fill="currentColor" />

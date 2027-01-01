@@ -1202,3 +1202,6 @@ select option {
     grid-template-columns: 1fr;
   }
 }
+
+.surveyEquipmentField { display:grid; align-content:start; gap:7px; min-width:0; }
+.surveyEquipmentField .entry-multi-trigger { min-height:44px; }

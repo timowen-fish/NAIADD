@@ -2,10 +2,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { UserProfile } from "../../types/user";
 import type {
   DataEntryStep,
-  SpecimenFormType,
+  SurveySpecimenFormType,
+  RecordKind,
   SurveySession,
 } from "../../types/surveySession";
 import LocationStep from "./LocationStep";
+import type { LocationRecord } from "../../types/location";
+import type { SurveyInfoRecord } from "../../types/survey";
+import type { SpecimenRecord } from "../../types/surveySession";
+import { ReleaseInformationStep, ReleaseBatchesStep, ReleaseReviewStep } from "./ReleaseWorkflowSteps";
+import { recordKindOf, isReleaseDraft, validRecordKind, surveyForm, hasDraftContent, applySelectedLocation, validateReleaseDetails, validateReleaseDraft, validateReleaseBatch } from "../../services/releaseEntryModel";
 import SurveyInfoStep from "./SurveyInfoStep";
 import SpecimenTypeSelector from "./SpecimenTypeSelector";
 import type { MusselObservationTable } from "./SpecimenStandardStep";
@@ -26,6 +32,7 @@ import {
   WORKFLOW_STEP_EVENT,
 } from "../../services/surveySessionService";
 import { parseSurveyFile } from "../../services/surveyFileService";
+import { prepareDraftLocation } from "../../services/siteIndexModel";
 import "../../styles/DataEntryWorkflow.css";
 
 const steps: Array<{ id: DataEntryStep; label: string }> = [
@@ -65,8 +72,8 @@ export default function DataEntryWorkflow({
     () => !session.specimenFormType,
   );
   const [pendingSpecimenType, setPendingSpecimenType] =
-    useState<SpecimenFormType | null>(
-      () => session.specimenFormType ?? null,
+    useState<SurveySpecimenFormType | null>(
+      () => surveyForm(session.specimenFormType),
     );
 
   const [importBusy, setImportBusy] = useState(false);
@@ -115,7 +122,7 @@ export default function DataEntryWorkflow({
       activeSessionIdRef.current = next.id;
       setSession(next);
       setStep(next.currentStep);
-      setPendingSpecimenType(next.specimenFormType);
+      setPendingSpecimenType(surveyForm(next.specimenFormType));
       setShowSpecimenSelector(!next.specimenFormType);
     };
 
@@ -181,7 +188,7 @@ export default function DataEntryWorkflow({
 
       if (requested === "specimens") {
         setShowSpecimenSelector(!session.specimenFormType);
-        setPendingSpecimenType(session.specimenFormType ?? null);
+        setPendingSpecimenType(surveyForm(session.specimenFormType));
       }
 
       setSession((current) => ({
@@ -200,14 +207,18 @@ export default function DataEntryWorkflow({
     };
   }, [session.specimenFormType]);
 
+  const release = isReleaseDraft(session);
+  const workflowSteps = steps.map(item => release && item.id === "survey" ? {...item,label:"Release Information"} :
+    release && item.id === "specimens" ? {...item,label:"Release Batches"} : item);
   const completion = useMemo(
     () => ({
       location: Boolean(session.location),
-      survey: Boolean(session.survey),
+      survey: release ? validateReleaseDetails(session.survey).length === 0 : Boolean(session.survey),
       specimens: Boolean(
-        session.specimenFormType && session.specimens.length > 0,
+        session.specimenFormType && session.specimens.length > 0 &&
+        (!release || session.specimens.every((batch,i)=>validateReleaseBatch(batch,i).length===0)),
       ),
-      review: Boolean(
+      review: release ? validateReleaseDraft(session).length===0 : Boolean(
         session.location &&
           session.survey &&
           session.specimenFormType &&
@@ -215,7 +226,7 @@ export default function DataEntryWorkflow({
       ),
       submit: false,
     }),
-    [session],
+    [session, release],
   );
 
   async function importSurveyFile(file: File): Promise<void> {
@@ -223,9 +234,12 @@ export default function DataEntryWorkflow({
     setImportMessage("");
     try {
       const imported = parseSurveyFile(JSON.parse(await file.text()), profile.uid);
-      if ((getSurveyDraft(profile.uid, imported.id) || imported.id === session.id) &&
-          !window.confirm("A survey with this ID already exists. Replace its contents with the imported file? Existing archived versions will be retained.")) return;
-      if (imported.id !== session.id && !window.confirm("Open this imported survey? The current survey will remain in Drafts.")) return;
+      const previous = getSurveyDraft(profile.uid, imported.id) ?? (imported.id === session.id ? session : null);
+      if (previous && recordKindOf(previous) !== recordKindOf(imported))
+        throw new Error("The imported record has the same draft ID but a different database type. Neither draft was overwritten.");
+      if (previous &&
+          !window.confirm("A record with this ID already exists. Replace its contents with the imported file? Existing archived versions will be retained.")) return;
+      if (imported.id !== session.id && !window.confirm("Open this imported record? The current draft will remain in Drafts.")) return;
       await flushLocalSurveyStorage(profile.uid);
       activeSessionIdRef.current = imported.id;
       let saved: SurveySession;
@@ -238,9 +252,9 @@ export default function DataEntryWorkflow({
       }
       setSession(saved);
       setStep("review");
-      setPendingSpecimenType(saved.specimenFormType);
+      setPendingSpecimenType(surveyForm(saved.specimenFormType));
       setShowSpecimenSelector(!saved.specimenFormType);
-      setImportMessage("Survey imported and saved on this device. Review its contents before submitting.");
+      setImportMessage("NAIADD record imported and saved on this device. Review its contents before continuing.");
     } catch (error) {
       setImportMessage(error instanceof Error ? error.message : "Unable to import this survey file.");
     } finally { setImportBusy(false); }
@@ -248,7 +262,7 @@ export default function DataEntryWorkflow({
 
   function newSurvey(): void {
     const confirmed = window.confirm(
-      "Start a new survey? Your current survey will remain available on the Drafts page.",
+      "Start a new record? Your current draft will remain available on the Drafts page.",
     );
 
     if (!confirmed) {
@@ -261,7 +275,7 @@ export default function DataEntryWorkflow({
 
   function goToStep(nextStep: DataEntryStep): void {
     if (nextStep === "specimens") {
-      setPendingSpecimenType(session.specimenFormType ?? null);
+      setPendingSpecimenType(surveyForm(session.specimenFormType));
       setShowSpecimenSelector(!session.specimenFormType);
     }
 
@@ -295,7 +309,7 @@ export default function DataEntryWorkflow({
   }
 
   function returnToSpecimenSelector(): void {
-    setPendingSpecimenType(session.specimenFormType ?? null);
+    setPendingSpecimenType(surveyForm(session.specimenFormType));
     setShowSpecimenSelector(true);
   }
 
@@ -326,6 +340,38 @@ export default function DataEntryWorkflow({
     openFreshSurvey();
   }
 
+  async function locationSaved(location: LocationRecord, kind: RecordKind): Promise<void> {
+    const current = sessionRef.current;
+    const next = applySelectedLocation(current, () => createSurveySession(profile.uid), kind, prepareDraftLocation(location));
+    if (next.id !== current.id) saveSurveySession(current);
+    activeSessionIdRef.current = next.id;
+    const saved = saveSurveySession(next);
+    alreadySavedRef.current = saved;
+    sessionRef.current = saved;
+    setSession(saved);
+    setPendingSpecimenType(surveyForm(saved.specimenFormType));
+    setShowSpecimenSelector(!saved.specimenFormType);
+    // Wait for the IndexedDB transaction and its physical-backup outbox
+    // entry. The Offline Helper writes its permanent JSON copy independently
+    // (and retries when available); an internet connection is not required.
+    await flushLocalSurveyStorage(profile.uid);
+    if (sessionRef.current.id === saved.id && sessionRef.current.currentStep === "survey") {
+      setStep("survey");
+    }
+  }
+
+  // Release inputs are committed to the active durable draft on change so
+  // sidebar navigation, page reload and offline transitions retain all fields.
+  function saveReleaseChange(patch: { survey?: SurveyInfoRecord; specimens?: SpecimenRecord[] }, nextStep?: DataEntryStep) {
+    const current = sessionRef.current;
+    if (!isReleaseDraft(current) || current.id !== session.id || !validRecordKind(current)) return;
+    const saved = saveSurveySession({ ...current, ...patch, currentStep: nextStep ?? current.currentStep });
+    alreadySavedRef.current = saved;
+    sessionRef.current = saved;
+    setSession(saved);
+    if (nextStep) setStep(nextStep);
+  }
+
   const specimenProps = {
     siteID: session.location?.SiteID,
     draftMusselRows: session.specimens as MusselObservationTable[],
@@ -338,13 +384,13 @@ export default function DataEntryWorkflow({
     <div className="data-entry-workflow">
       <header className="workflow-header">
         <div>
-          <p>Data Entry</p>
-          <h1>{steps.find((item) => item.id === step)?.label}</h1>
+          <p>Data Entry{release ? " · Release Data" : session.location ? " · Survey Data" : ""}</p>
+          <h1>{workflowSteps.find((item) => item.id === step)?.label}</h1>
           <span>Completed workflow sections saved on this device</span>
         </div>
 
         <button type="button" onClick={newSurvey}>
-          Start New Survey
+          Start New Record
         </button>
       </header>
       {session.returnedSubmission && (
@@ -355,8 +401,11 @@ export default function DataEntryWorkflow({
         </section>
       )}
 
+      {!validRecordKind(session) && <section className="workflow-returned-note" role="alert">
+        <strong>Invalid data-entry type</strong><p>Export the draft or restore its original file. It cannot be submitted to the Survey Database.</p>
+      </section>}
       <div className="workflow-step-strip">
-        {steps.map((item) => (
+        {workflowSteps.map((item) => (
           <button
             key={item.id}
             type="button"
@@ -373,13 +422,14 @@ export default function DataEntryWorkflow({
         <LocationStep
           profile={profile}
           savedLocation={session.location}
-          onLocationSaved={(location) =>
-            update({ location }, "survey")
-          }
+          recordKind={recordKindOf(session)}
+          hasWork={hasDraftContent(session)}
+          correctionLocked={!!session.returnedSubmission}
+          onLocationSaved={locationSaved}
         />
       )}
 
-      {step === "survey" && session.location && (
+      {step === "survey" && !release && session.location && (
         <SurveyInfoStep
           location={session.location}
           initialSurvey={session.survey}
@@ -387,11 +437,18 @@ export default function DataEntryWorkflow({
           onSurveySaved={(survey) => {
             update({ survey }, "specimens");
             setPendingSpecimenType(
-              session.specimenFormType ?? null,
+              surveyForm(session.specimenFormType),
             );
             setShowSpecimenSelector(!session.specimenFormType);
           }}
         />
+      )}
+
+      {step === "survey" && release && session.location && validRecordKind(session) && (
+        <ReleaseInformationStep session={session}
+          onChange={(survey)=>saveReleaseChange({survey})}
+          onBack={()=>goToStep("location")}
+          onContinue={()=>saveReleaseChange({},"specimens")} />
       )}
 
       {step === "survey" && !session.location && (
@@ -403,6 +460,7 @@ export default function DataEntryWorkflow({
       )}
 
       {step === "specimens" &&
+        !release &&
         session.location &&
         session.survey &&
         showSpecimenSelector && (
@@ -415,6 +473,7 @@ export default function DataEntryWorkflow({
         )}
 
       {step === "specimens" &&
+        !release &&
         session.location &&
         session.survey &&
         !showSpecimenSelector &&
@@ -423,6 +482,7 @@ export default function DataEntryWorkflow({
         )}
 
       {step === "specimens" &&
+        !release &&
         session.location &&
         session.survey &&
         !showSpecimenSelector &&
@@ -431,12 +491,20 @@ export default function DataEntryWorkflow({
         )}
 
       {step === "specimens" &&
+        !release &&
         session.location &&
         session.survey &&
         !showSpecimenSelector &&
         session.specimenFormType === "musselrama" && (
           <MusselramaStep key={session.id} {...specimenProps} />
         )}
+
+      {step === "specimens" && release && session.location && session.survey && validRecordKind(session) && (
+        <ReleaseBatchesStep key={session.id} session={session}
+          onChange={(specimens)=>saveReleaseChange({specimens})}
+          onBack={()=>goToStep("survey")}
+          onContinue={()=>saveReleaseChange({},"review")} />
+      )}
 
       {step === "specimens" &&
         (!session.location || !session.survey) && (
@@ -451,7 +519,7 @@ export default function DataEntryWorkflow({
           />
         )}
 
-      {step === "review" && (
+      {step === "review" && !release && (
         <ReviewStep
           key={`${session.id}:${session.updatedAt}`}
           session={session}
@@ -462,12 +530,18 @@ export default function DataEntryWorkflow({
         />
       )}
 
+      {step === "review" && release && (
+        <ReleaseReviewStep session={session}
+          onEditLocation={()=>goToStep("location")} onEditInfo={()=>goToStep("survey")}
+          onEditBatches={()=>goToStep("specimens")} onContinue={()=>goToStep("submit")} />
+      )}
+
       {step === "review" && (
         <section className="workflow-import">
-          <h2>Import Survey File</h2>
-          <p>Restore a NAIADD survey JSON downloaded from Submit or the permanent Drafts archive.</p>
+          <h2>Import Survey or Release File</h2>
+          <p>Restore a NAIADD survey or release JSON downloaded from Submit or the permanent Drafts archive.</p>
           <label className="workflow-import-button">
-            Choose Survey File
+            Choose NAIADD File
             <input type="file" accept=".json,application/json" disabled={importBusy}
               onChange={(event) => {
                 const file = event.currentTarget.files?.[0];

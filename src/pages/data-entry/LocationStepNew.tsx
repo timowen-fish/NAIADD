@@ -6,15 +6,16 @@ import "leaflet/dist/leaflet.css";
 import type { UserProfile } from "../../types/user";
 import type { LocationRecord } from "../../types/location";
 import { loadReferenceData } from "../../services/referenceDataService";
-import { createSite, saveCurrentLocation } from "../../services/siteService";
+import type { RecordKind } from "../../types/surveySession";
 import "../../styles/LocationStepNew.css";
 import "../../styles/ExistingSiteStep.css";
 
 type Props = {
   profile: UserProfile;
+  recordKind?: RecordKind;
   savedLocation?: LocationRecord | null;
   onBack: () => void;
-  onLocationSaved: (site: LocationRecord) => void;
+  onLocationSaved: (site: LocationRecord) => Promise<void>;
 };
 type Mode = "downstream" | "upstream"; type Basemap = "dark" | "satellite";
 const center: [number, number] = [37.55, -78.6];
@@ -133,6 +134,7 @@ function makeSiteId(profile: UserProfile) { const raw = (profile.email.split("@"
 
 export default function LocationStepNew({
   profile,
+  recordKind = "survey",
   savedLocation = null,
   onBack,
   onLocationSaved,
@@ -270,7 +272,26 @@ export default function LocationStepNew({
     }
   }
   function gps(capture:boolean){ if(!navigator.geolocation){setMessage("GPS is not supported on this device.");return;} setMessage("Requesting current GPS location…"); navigator.geolocation.getCurrentPosition((p)=>{ const t:[number,number]=[p.coords.latitude,p.coords.longitude]; setFlyTarget(t); if(capture)void setPoint(mode,...t); else setMessage(`Map zoomed to current location. Accuracy approximately ${Math.round(p.coords.accuracy)} meters.`); },()=>setMessage("Unable to retrieve GPS location. Check location permission and try again."),{enableHighAccuracy:true,timeout:15000,maximumAge:0}); }
-  async function save(){ if(!downstream){setMessage("A downstream coordinate is required before saving.");return;} if(!record.Waterbody.trim()||!record.SiteName.trim()){setMessage("Waterbody and Site Name are required before saving.");return;} setSaving(true); try{ const newSite: LocationRecord = { ...record, EntryMode: "new" }; await createSite(newSite); saveCurrentLocation(newSite); onLocationSaved(newSite); setMessage("New site saved and selected as the current location."); }catch{setMessage("The site could not be saved. Check your connection and Firestore permissions.");}finally{setSaving(false);} }
+  async function save() {
+    if (saving) return;
+    if (!downstream) { setMessage("Valid downstream coordinates are required."); return; }
+    if (!record.Waterbody.trim() || !record.SiteName.trim()) {
+      setMessage("Waterbody and Site Name are required before saving.");
+      return;
+    }
+    setSaving(true);
+    try {
+      // Both database types use the same durable draft checkpoint. No site
+      // registration or other Firestore write happens during data entry.
+      await onLocationSaved({ ...record, EntryMode: "new" });
+    } catch (error) {
+      console.error("Unable to save the local location draft.", error);
+      setMessage("The location could not be saved locally. " +
+        (error instanceof Error ? error.message : "Keep this form open and try again."));
+    } finally {
+      setSaving(false);
+    }
+  }
 
   const messageIsError =
     message.toLowerCase().includes("required") ||
@@ -287,7 +308,7 @@ export default function LocationStepNew({
         <div className="stepIcon">📍</div>
 
         <div>
-          <p className="stepKicker">Create New Sampling Site</p>
+          <p className="stepKicker">Create New {recordKind === "survey" ? "Sampling" : "Release"} Site</p>
           <h1>New Site Location</h1>
           <p>
             Place the downstream and optional upstream points, then enter the
@@ -515,7 +536,7 @@ export default function LocationStepNew({
                   : ""
               }
               onChange={(event) => {
-                const value = Number(event.target.value);
+                const value = event.target.value.trim() ? Number(event.target.value) : Number.NaN;
                 setRecord((current) => ({
                   ...current,
                   LatitudeDD: value,
@@ -535,7 +556,7 @@ export default function LocationStepNew({
                   : ""
               }
               onChange={(event) => {
-                const value = Number(event.target.value);
+                const value = event.target.value.trim() ? Number(event.target.value) : Number.NaN;
                 setRecord((current) => ({
                   ...current,
                   LongitudeDD: value,
@@ -655,8 +676,8 @@ export default function LocationStepNew({
           <div>
             <h2>Save New Site</h2>
             <p className="thinText">
-              Saving creates the site and selects it as the current location
-              for the survey.
+              Saving stores this location in your local {recordKind === "release" ? "release" : "survey"} draft.
+              Nothing is sent to the database until submission.
             </p>
           </div>
 

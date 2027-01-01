@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { CircleMarker, MapContainer, TileLayer } from "react-leaflet";
 import "leaflet/dist/leaflet.css";
 import type {
@@ -6,6 +6,7 @@ import type {
   SurveySession,
 } from "../../types/surveySession";
 import "../../styles/ReviewStep.css";
+import { specimenDetailsSummary, validateSpecimenDetails } from "../../services/specimenDetailsModel";
 
 type Props = {
   session: SurveySession;
@@ -63,7 +64,7 @@ function specimenTypeLabel(type: SpecimenFormType | null | undefined): string {
   return "Not selected";
 }
 
-function formatDate(value: unknown): string {
+export function formatDate(value: unknown): string {
   const text = display(value, "");
   if (!text) return "—";
 
@@ -106,6 +107,11 @@ export default function ReviewStep({
       }),
     [rows],
   );
+
+  const detailRows = useMemo(()=>rows.map((row,index)=>({row,index,summary:specimenDetailsSummary(row)})).filter(item=>item.summary.length>0),[rows]);
+  const [detailPage,setDetailPage] = useState(0);
+  const pageCount=Math.max(1,Math.ceil(detailRows.length/20));
+  const safeDetailPage=Math.min(detailPage,pageCount-1);
 
   const speciesSummary = useMemo(() => {
     const summary = new Map<string, number>();
@@ -186,6 +192,7 @@ export default function ReviewStep({
     [realRows],
   );
 
+  const invalidDetails=useMemo(()=>rows.filter(row=>validateSpecimenDetails(row)!==null).length,[rows]);
   const missingNames = useMemo(() => rows.filter(row => !display(firstValue(row, ["ScientificName", "scientificName"]), "")).length, [rows]);
   const missingCondition = realRows.filter(
     (row) =>
@@ -254,6 +261,8 @@ export default function ReviewStep({
     text: `${missingNames} specimen row(s) missing Scientific Name. Partial rows were retained in the draft.`,
     action: onEditSpecimens,
   });
+
+  if(invalidDetails>0)validationItems.push({level:"error",text:`${invalidDetails} specimen row(s) have an invalid numeric measurement or survey score.`,action:onEditSpecimens});
 
   if (missingCondition > 0) {
     validationItems.push({
@@ -383,13 +392,7 @@ export default function ReviewStep({
             label="Equipment"
             value={firstValue(survey, ["Equipment", "equipment"])}
           />
-          <Definition
-            label="Storage Location"
-            value={firstValue(survey, [
-              "StorageLocation",
-              "storageLocation",
-            ])}
-          />
+          <Definition label="Number of Collectors" value={firstValue(survey,["NumberOfCollectors","numberOfCollectors"])} />
           <Definition
             label="Total Person Hours"
             value={firstValue(survey, [
@@ -450,6 +453,14 @@ export default function ReviewStep({
               </div>
             )}
           </div>
+          {detailRows.length>0&&<div className="reviewSpeciesSummary">
+            <h3>Measurements &amp; specimen details ({detailRows.length.toLocaleString()})</h3>
+            <div className="reviewSpeciesRows">{detailRows.slice(safeDetailPage*20,(safeDetailPage+1)*20).map(({row,index,summary})=>
+              <details key={index} className="review-specimen-details"><summary>Row {index+1} · <em>{display(row.ScientificName)}</em></summary>
+                <p>{summary}</p>
+              </details>)}</div>
+            {pageCount>1&&<div className="review-detail-pager"><button type="button" disabled={safeDetailPage===0} onClick={()=>setDetailPage(safeDetailPage-1)}>Previous</button><span>Page {safeDetailPage+1} of {pageCount}</span><button type="button" disabled={safeDetailPage+1>=pageCount} onClick={()=>setDetailPage(safeDetailPage+1)}>Next</button></div>}
+          </div>}
         </ReviewCard>
 
         <section className="reviewValidationCard">
@@ -495,7 +506,7 @@ export default function ReviewStep({
   );
 }
 
-function ReviewCard({
+export function ReviewCard({
   title,
   icon,
   onEdit,
@@ -522,7 +533,7 @@ function ReviewCard({
   );
 }
 
-function Definition({
+export function Definition({
   label,
   value,
   mono = false,
@@ -539,7 +550,7 @@ function Definition({
   );
 }
 
-function Metric({ label, value }: { label: string; value: string }) {
+export function Metric({ label, value }: { label: string; value: string }) {
   return (
     <div className="reviewMetric">
       <span>{label}</span>

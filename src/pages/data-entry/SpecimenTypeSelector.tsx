@@ -1,8 +1,8 @@
-import type { SpecimenFormType } from "../../types/surveySession";
+import type { SurveySpecimenFormType } from "../../types/surveySession";
 import "../../styles/SpecimenTypeSelector.css";
 
 type SpecimenTypeOption = {
-  id: SpecimenFormType;
+  id: SurveySpecimenFormType;
   icon: string;
   title: string;
   subtitle: string;
@@ -46,8 +46,8 @@ const specimenTypes: SpecimenTypeOption[] = [
 ];
 
 type Props = {
-  selectedType: SpecimenFormType | null;
-  onSelect: (type: SpecimenFormType) => void;
+  selectedType: SurveySpecimenFormType | null;
+  onSelect: (type: SurveySpecimenFormType) => void;
   onContinue: () => void;
   onBack: () => void;
 };

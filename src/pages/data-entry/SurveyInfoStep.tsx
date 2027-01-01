@@ -1,6 +1,8 @@
 import "../../styles/SurveyInfoStep.css";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 
+import { MultiReferenceSelect } from "../../components/data-entry/ReferenceControls";
+import { collectorTotal, personHours } from "../../services/surveyEffortModel";
 import type { LocationRecord } from "../../types/location";
 import type { SurveyInfoRecord } from "../../types/survey";
 import {
@@ -23,7 +25,6 @@ type DataEntryLists = {
   Taxa: string[];
   Equipment: string[];
   TargetSpecies: string[];
-  StorageLocation: string[];
   Visibility: string[];
   HydrologicFeature: string[];
   DominantSubstrate: string[];
@@ -46,7 +47,6 @@ const fallbackLists: DataEntryLists = {
   Taxa: ["mussel"],
   Equipment: [],
   TargetSpecies: ["None"],
-  StorageLocation: [],
   Visibility: [],
   HydrologicFeature: [],
   DominantSubstrate: [],
@@ -69,7 +69,6 @@ type CachedSurveyDefaults = {
   Taxa?: string;
   TargetSpecies?: string;
   Equipment?: string;
-  StorageLocation?: string;
 };
 
 const REQUIRED_SURVEY_CACHE_KEY = "naiadd.survey.requiredDefaults.v1";
@@ -113,7 +112,6 @@ function readSurveyDefaults(): CachedSurveyDefaults {
       Taxa: String(parsed.Taxa ?? ""),
       TargetSpecies: String(parsed.TargetSpecies ?? ""),
       Equipment: String(parsed.Equipment ?? ""),
-      StorageLocation: String(parsed.StorageLocation ?? ""),
     };
   } catch {
     return {};
@@ -251,6 +249,8 @@ function SurveyInfoStep({
   initialSurvey,
   onSurveySaved,
 }: SurveyInfoStepProps) {
+  const equipmentId=useId();
+  const [collectorOverride,setCollectorOverride]=useState<string|null>(()=>initialSurvey?.NumberOfCollectors!=null?String(initialSurvey.NumberOfCollectors):null);
   const today = new Date().toISOString().slice(0, 10);
   const cachedDefaults = useMemo(() => readSurveyDefaults(), []);
 
@@ -277,7 +277,6 @@ function SurveyInfoStep({
     Equipment: cachedDefaults.Equipment || "",
     EffortSeconds: "",
 
-    StorageLocation: cachedDefaults.StorageLocation || "",
     TotalTime: "",
     Comments: "",
     SiteComments: "",
@@ -381,10 +380,6 @@ function SurveyInfoStep({
                   "target taxon",
                   "targetspecies",
                 ]),
-          StorageLocation: getReferenceList(general, [
-            "storage location",
-            "storagelocation",
-          ]),
           Visibility: getReferenceList(general, ["visibility"]),
           HydrologicFeature: getReferenceList(general, [
             "hydrologic feature",
@@ -482,13 +477,20 @@ function SurveyInfoStep({
   }, [lists]);
 
   const collectors = normalizeMultiValue(form.Collectors);
-  const collectorCount = collectors.length;
+  const collectorCount = collectorTotal(collectorOverride,collectors.length);
+  const calculatedHours = personHours(form.TotalTime,collectorCount);
+  const totalPersonHours = calculatedHours===null?"":calculatedHours.toFixed(2);
 
-  const totalPersonHours = useMemo(() => {
-    const hours = Number(form.TotalTime);
-    if (!Number.isFinite(hours) || hours < 0 || collectorCount === 0) return "";
-    return (hours * collectorCount).toFixed(2);
-  }, [form.TotalTime, collectorCount]);
+  function updateCollectors(selected: string[]) {
+    setForm(current=>({...current,Collectors:selected}));
+    // If more named personnel are selected than the previous total, increase
+    // the minimum. Removing a name does not erase an explicitly entered crew.
+    setCollectorOverride(current=>{
+      if(current===null||current.trim()==="")return current;
+      const n=Number(current);
+      return Number.isSafeInteger(n)&&n>=0&&n<selected.length?String(selected.length):current;
+    });
+  }
 
   const requiredCompleteCount = [
     form.SurveyDate,
@@ -508,6 +510,7 @@ function SurveyInfoStep({
 
   function applyCachedDefaults() {
     const cached = readSurveyDefaults();
+    if(cached.Collectors?.length)updateCollectors(cached.Collectors);
     setForm((current) => ({
       ...current,
       IdentifiedBy: cached.IdentifiedBy || current.IdentifiedBy,
@@ -519,7 +522,6 @@ function SurveyInfoStep({
       Taxa: cached.Taxa || current.Taxa,
       TargetSpecies: cached.TargetSpecies || current.TargetSpecies,
       Equipment: cached.Equipment || current.Equipment,
-      StorageLocation: cached.StorageLocation || current.StorageLocation,
     }));
   }
 
@@ -549,6 +551,7 @@ function SurveyInfoStep({
     if (!form.SurveyDate) missing.push("Survey Date");
     if (!form.IdentifiedBy) missing.push("Identified By");
     if (collectors.length === 0) missing.push("Collectors");
+    if (collectorCount===null) missing.push("Number of Collectors (a whole number at least as large as the named crew)");
     if (!form.Project) missing.push("Project");
     if (samplingMethods.length === 0) missing.push("Sampling Method");
     if (!form.Taxa) missing.push("Taxa Surveyed");
@@ -575,8 +578,10 @@ function SurveyInfoStep({
 
       NumberOfCollectors: collectorCount,
       TotalTime: form.TotalTime ? Number(form.TotalTime) : null,
-      TotalPersonHours: totalPersonHours ? Number(totalPersonHours) : null,
-      StorageLocation: form.StorageLocation ? String(form.StorageLocation) : null,
+      TotalPersonHours: calculatedHours,
+      // Retain historical storage values on existing drafts, but do not ask for
+      // them or reuse them in new surveys.
+      ...(initialSurvey&&Object.hasOwn(initialSurvey,"StorageLocation")?{StorageLocation:initialSurvey.StorageLocation}:{}),
       Comments: form.Comments ? String(form.Comments) : null,
       SiteComments: form.SiteComments ? String(form.SiteComments) : null,
       AirTemp: form.AirTemp ? String(form.AirTemp) : null,
@@ -651,7 +656,6 @@ function SurveyInfoStep({
       Taxa: String(form.Taxa),
       TargetSpecies: String(form.TargetSpecies),
       Equipment: String(form.Equipment || ""),
-      StorageLocation: String(form.StorageLocation || ""),
     });
 
     try {
@@ -715,7 +719,7 @@ function SurveyInfoStep({
         <div className="cacheHelperBar">
           <div>
             <strong>Last survey defaults</strong>
-            <span>Reuse personnel, project, method, taxa, and storage values.</span>
+            <span>Reuse personnel, project, method, taxa, and equipment values.</span>
           </div>
           <button
             type="button"
@@ -799,10 +803,8 @@ function SurveyInfoStep({
           required
           options={lists.Collectors}
           selected={form.Collectors}
-          onChange={(selected) =>
-            setForm((current) => ({ ...current, Collectors: selected }))
-          }
-          note={`${collectorCount} collector${collectorCount === 1 ? "" : "s"} selected. The count is calculated automatically.`}
+          onChange={updateCollectors}
+          note={`${collectors.length} named collector${collectors.length === 1 ? "" : "s"} selected. Set the actual crew size below, including unnamed collectors.`}
         />
 
         <MultiPicklist
@@ -819,23 +821,21 @@ function SurveyInfoStep({
       <details className="existingSiteCard" open>
         <summary className="detailsSummary">Survey Effort and Collection</summary>
         <div className="detailsGrid detailsPad">
-          <label>
-            Equipment
-            <select
-              className="input"
-              value={String(form.Equipment)}
-              onChange={(event) => updateField("Equipment", event.target.value)}
-            >
-              <option value="">Select Equipment</option>
-              {lists.Equipment.map((value) => (
-                <option key={value} value={value}>{value}</option>
-              ))}
-            </select>
-          </label>
+          <div className="surveyEquipmentField">
+            <label htmlFor={equipmentId}>Equipment</label>
+            <MultiReferenceSelect inputId={equipmentId} label="Equipment" value={String(form.Equipment??"")}
+              options={lists.Equipment} onChange={value=>updateField("Equipment",value)} allowCustom/>
+          </div>
 
           <label>
             Number of Collectors
-            <input className="input locked" value={collectorCount} readOnly />
+            <input className="input" type="number" min={Math.max(1,collectors.length)} step={1}
+              inputMode="numeric" value={collectorOverride??String(collectors.length)}
+              onChange={event=>setCollectorOverride(event.target.value)}
+              onBlur={()=>{if(collectorOverride?.trim()==="")setCollectorOverride(null);}}
+              aria-invalid={collectorCount===null&&collectorOverride!==null&&collectorOverride!==""}
+            />
+            <small className="formSectionNote">{collectors.length} named; include unnamed collectors.</small>
           </label>
 
           {numberInput("TotalTime", "Total Survey Time (hours)", { min: 0 })}
@@ -847,19 +847,6 @@ function SurveyInfoStep({
 
           {numberInput("EffortSeconds", "Timed Effort (seconds)", { min: 0 })}
 
-          <label>
-            Storage Location
-            <select
-              className="input"
-              value={String(form.StorageLocation)}
-              onChange={(event) => updateField("StorageLocation", event.target.value)}
-            >
-              <option value="">Select Storage Location</option>
-              {lists.StorageLocation.map((value) => (
-                <option key={value} value={value}>{value}</option>
-              ))}
-            </select>
-          </label>
         </div>
 
         <div className="detailsGrid detailsPad">

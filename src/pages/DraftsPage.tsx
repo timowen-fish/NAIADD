@@ -21,6 +21,7 @@ import {
 } from "../services/submissionService";
 import { DELIVERY_CHANGED, listLocalDeliveries } from "../services/submissionDeliveryStore";
 import { sameSurvey, type DeliveryRecord } from "../services/submissionDeliveryModel";
+import { isReleaseDraft } from "../services/releaseEntryModel";
 import { confirmedResubmission } from "../services/returnedSubmissionModel";
 import "../styles/DraftsPage.css";
 
@@ -113,6 +114,7 @@ function sessionSurveyors(session: SurveySession): string {
   const survey = asRecord(session.survey);
 
   for (const key of [
+    "Release Crew",
     "Surveyors",
     "surveyors",
     "LeadBiologist",
@@ -140,7 +142,7 @@ function sessionSurveyors(session: SurveySession): string {
     }
   }
 
-  return "Surveyors not entered";
+  return isReleaseDraft(session) ? "Release crew not entered" : "Surveyors not entered";
 }
 
 function formatDate(
@@ -317,7 +319,7 @@ function DraftCard({
     : "";
 
   return (
-    <article className="draft-card">
+    <article className={`draft-card ${isReleaseDraft(draft.session) ? "draft-card-release" : "draft-card-survey"}`}>
       <div className="draft-card-topline">
         <div className="draft-card-title">
           <span
@@ -329,7 +331,7 @@ function DraftCard({
 
           <div>
             <h2>{draft.metadata.siteName}</h2>
-            <p>{draft.metadata.waterbody}</p>
+            <p>{draft.metadata.waterbody} · {isReleaseDraft(draft.session) ? "Release Data" : "Survey Data"}</p>
           </div>
         </div>
 
@@ -366,7 +368,7 @@ function DraftCard({
           </span>
 
           <div>
-            <small>Survey date</small>
+            <small>{isReleaseDraft(draft.session) ? "Release date" : "Survey date"}</small>
             <strong>
               {formatDate(draft.metadata.surveyDate)}
             </strong>
@@ -382,7 +384,7 @@ function DraftCard({
           </span>
 
           <div>
-            <small>Surveyors</small>
+            <small>{isReleaseDraft(draft.session) ? "Release crew" : "Surveyors"}</small>
             <strong>{draft.surveyors}</strong>
           </div>
         </div>
@@ -407,7 +409,7 @@ function DraftCard({
       <div className="draft-progress">
         <div className="draft-progress-heading">
           <div>
-            <span>Survey progress</span>
+            <span>{isReleaseDraft(draft.session) ? "Release progress" : "Survey progress"}</span>
             <strong>{draft.currentStepLabel}</strong>
           </div>
 
@@ -417,7 +419,7 @@ function DraftCard({
         <div
           className="draft-progress-track"
           role="progressbar"
-          aria-label={`Survey progress ${draft.metadata.progressPercent}%`}
+          aria-label={`${isReleaseDraft(draft.session) ? "Release" : "Survey"} progress ${draft.metadata.progressPercent}%`}
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={draft.metadata.progressPercent}
@@ -438,7 +440,7 @@ function DraftCard({
       <div className="draft-card-counts">
         <div>
           <strong>{draft.metadata.specimenCount}</strong>
-          <span>Specimens</span>
+          <span>{isReleaseDraft(draft.session) ? "Mussels released" : "Specimens"}</span>
         </div>
 
         <div>
@@ -447,6 +449,7 @@ function DraftCard({
         </div>
       </div>
 
+      {isReleaseDraft(draft.session) && <p>Release Data · locally saved.</p>}
       {draft.session.returnedSubmission && <p>DBA correction · revision {draft.session.returnedSubmission.revision}. Resubmit online to the original record.</p>}
       {matchesFilter(draft.status, "delivery") && <p>Check Submission History for the frozen queued copy. Editing this draft does not modify an existing submission.</p>}
       <div className="draft-card-actions">
@@ -564,6 +567,12 @@ export default function DraftsPage({
   const drafts = useMemo<DraftSummary[]>(() => {
     return sessions
       .map(({ session, metadata }) => {
+        if (isReleaseDraft(session)) return {
+          session, metadata, status: "In Progress", submission: null,
+          surveyors: sessionSurveyors(session),
+          currentStepLabel: metadata.currentStep === "survey" ? "Release Information" :
+            metadata.currentStep === "specimens" ? "Release Batches" : STEP_LABELS[metadata.currentStep],
+        } satisfies DraftSummary;
         const remote = submissionForSession(session, submissions);
         const local = localDeliveries.find(record => record.submission.metadata.collectionId === session.collectionId);
         const matches = (candidate: SurveySubmission) => sameSurvey(candidate, {
@@ -769,12 +778,11 @@ export default function DraftsPage({
       <header className="drafts-page-header">
         <div>
           <p className="drafts-eyebrow">
-            SURVEY WORKBENCH
+            DATA WORKBENCH
           </p>
           <h1>Drafts</h1>
           <span>
-            Continue saved field work, review survey
-            progress, and track submitted records.
+            Continue saved survey and release records, review progress, and track submitted records.
           </span>
         </div>
 
@@ -787,7 +795,7 @@ export default function DraftsPage({
           <span aria-hidden="true">＋</span>
           {busyId === "new"
             ? "Creating..."
-            : "New Survey"}
+            : "New Record"}
         </button>
       </header>
 

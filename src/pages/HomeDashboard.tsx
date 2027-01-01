@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   BarChart3,
   ClipboardList,
+  ChevronDown,
   Database,
   Shell,
   MapPin,
@@ -37,7 +39,11 @@ import {
 } from "../services/snapshotService";
 
 import { useProductionRevision } from "../hooks/useProductionRevision";
-import { loadBrianReleaseRecords } from "../services/distributionService";
+import { loadReleaseDashboardData } from "../services/distributionService";
+import { EMPTY_RELEASE_DASHBOARD_SUMMARY, type ReleaseMapPoint } from "../services/releaseDashboardModel";
+import { readCoherentDashboard } from "../services/dashboardReadModel";
+import { combinedDatabaseCheckLabel, dashboardSyncNotice, releaseDashboardStatus, surveyDashboardStatus, type DashboardStatus } from "../services/dashboardStatusModel";
+import NavigationLoadingOverlay from "../components/layout/NavigationLoadingOverlay";
 
 import "../styles/HomeDashboard.css";
 
@@ -53,22 +59,6 @@ type DashboardSummary = {
   speciesEncountered: number;
   musselsProcessed: number;
   mostCommonSpecies: string;
-};
-
-type ReleaseDashboardSummary = {
-  releasesCompleted: number;
-  releaseLocations: number;
-  speciesPropagated: number;
-  musselsPropagated: number;
-  highestPropagatedSpecies: string;
-};
-
-const EMPTY_RELEASE_DASHBOARD_SUMMARY: ReleaseDashboardSummary = {
-  releasesCompleted: 0,
-  releaseLocations: 0,
-  speciesPropagated: 0,
-  musselsPropagated: 0,
-  highestPropagatedSpecies: "—",
 };
 
 type RecentSurvey = {
@@ -98,15 +88,6 @@ type SiteMapPoint = {
   latitude: number;
   longitude: number;
 };
-
-type ReleaseMapPoint = {
-  coordinateKey: string;
-  recordCount: number;
-  species: string[];
-  latitude: number;
-  longitude: number;
-};
-
 
 type DashboardAnalytics = {
   summary: DashboardSummary;
@@ -156,18 +137,7 @@ let dashboardSnapshotRowsCache: AnyRecord[] | null = null;
 let dashboardSnapshotRowsPromise: Promise<AnyRecord[]> | null = null;
 let dashboardRowsRevision = "";
 let dashboardPromiseRevision = "";
-let dashboardReleaseRecordsPromise: ReturnType<typeof loadBrianReleaseRecords> | null = null;
 
-function loadDashboardReleaseRecordsOnce(): ReturnType<typeof loadBrianReleaseRecords> {
-  if (!dashboardReleaseRecordsPromise) {
-    dashboardReleaseRecordsPromise = loadBrianReleaseRecords().catch((error) => {
-      dashboardReleaseRecordsPromise = null;
-      throw error;
-    });
-  }
-
-  return dashboardReleaseRecordsPromise;
-}
 
 const APP_STARTUP_DATA_READY_EVENT = "naiadd:startup-data-ready";
 
@@ -996,11 +966,18 @@ export default function HomeDashboard({ profile }: HomeDashboardProps) {
   const [isSyncing, setIsSyncing] = useState(false);
   const [isRecentActivityOpen, setIsRecentActivityOpen] = useState(false);
   const [isOnline, setIsOnline] = useState(() => navigator.onLine);
-  const [releaseMapPoints, setReleaseMapPoints] = useState<ReleaseMapPoint[]>([]);
-  const [releaseSummary, setReleaseSummary] = useState<ReleaseDashboardSummary>(
-    EMPTY_RELEASE_DASHBOARD_SUMMARY,
-  );
+  const [releaseDashboard, setReleaseDashboard] = useState<Awaited<ReturnType<typeof loadReleaseDashboardData>> | null>(null);
   const [isReleaseSummaryLoading, setIsReleaseSummaryLoading] = useState(true);
+  const [releaseLoadError, setReleaseLoadError] = useState("");
+  const [syncMessage,setSyncMessage] = useState("");
+  const [syncNotice,setSyncNotice] = useState<DashboardStatus|null>(null);
+  const [surveyCheckedAt,setSurveyCheckedAt] = useState<string|undefined>(undefined);
+  const [showSyncDetails,setShowSyncDetails] = useState(false);
+  const dashboardRequestRef = useRef(0);
+  const manualSyncRef = useRef(false);
+  const loadedRevisionRef = useRef<string | null>(null);
+  const releaseSummary = releaseDashboard?.analytics.summary ?? EMPTY_RELEASE_DASHBOARD_SUMMARY;
+  const releaseMapPoints = releaseDashboard?.analytics.sitePoints ?? [];
 
   const analytics = useMemo(
     () =>
@@ -1015,108 +992,6 @@ export default function HomeDashboard({ profile }: HomeDashboardProps) {
           },
     [snapshotRows],
   );
-
-  useEffect(() => {
-    let cancelled = false;
-
-    async function loadReleaseMapPoints() {
-      try {
-        const records = await loadDashboardReleaseRecordsOnce();
-        if (cancelled) return;
-
-        const grouped = new Map<string, ReleaseMapPoint>();
-        const propagatedSpecies = new Set<string>();
-        const propagatedTotals = new Map<string, number>();
-        let musselsPropagated = 0;
-
-        for (const record of records) {
-          const species = String(record.scientificName || "").trim();
-          const rawReleaseCount = getValue(record.raw, [
-            "Release Count",
-            "ReleaseCount",
-            "Release_Count",
-            "Quantity",
-            "Count",
-          ]);
-          const releaseCount = toMusselCount(rawReleaseCount);
-
-          if (species) {
-            propagatedSpecies.add(species);
-            propagatedTotals.set(
-              species,
-              (propagatedTotals.get(species) ?? 0) + releaseCount,
-            );
-          }
-
-          musselsPropagated += releaseCount;
-          const latitude = Number(record.latitude);
-          const longitude = Number(record.longitude);
-
-          if (
-            !Number.isFinite(latitude) ||
-            !Number.isFinite(longitude) ||
-            latitude < -90 ||
-            latitude > 90 ||
-            longitude < -180 ||
-            longitude > 180 ||
-            latitude === 0 ||
-            longitude === 0
-          ) {
-            continue;
-          }
-
-          const coordinateKey = `${latitude},${longitude}`;
-          const existing = grouped.get(coordinateKey);
-
-          if (!existing) {
-            grouped.set(coordinateKey, {
-              coordinateKey,
-              recordCount: 1,
-              species: species ? [species] : [],
-              latitude,
-              longitude,
-            });
-            continue;
-          }
-
-          existing.recordCount += 1;
-          if (species && !existing.species.includes(species)) {
-            existing.species.push(species);
-          }
-        }
-
-        for (const point of grouped.values()) {
-          point.species.sort((left, right) => left.localeCompare(right));
-        }
-
-        const highestPropagatedSpecies = [...propagatedTotals.entries()]
-          .sort((left, right) => right[1] - left[1])[0]?.[0] ?? "—";
-
-        setReleaseSummary({
-          releasesCompleted: records.length,
-          releaseLocations: grouped.size,
-          speciesPropagated: propagatedSpecies.size,
-          musselsPropagated,
-          highestPropagatedSpecies,
-        });
-        setReleaseMapPoints([...grouped.values()]);
-        setIsReleaseSummaryLoading(false);
-      } catch (error) {
-        console.warn("Unable to load Release Database dashboard metrics.", error);
-        if (!cancelled) {
-          setReleaseMapPoints([]);
-          setReleaseSummary(EMPTY_RELEASE_DASHBOARD_SUMMARY);
-          setIsReleaseSummaryLoading(false);
-        }
-      }
-    }
-
-    void loadReleaseMapPoints();
-
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -1164,81 +1039,105 @@ export default function HomeDashboard({ profile }: HomeDashboardProps) {
     };
   }, [profile.uid]);
 
-  useEffect(() => {
-    const loadState = { cancelled: false };
-
-    async function loadSnapshotFromCache() {
-      try {
-        setSnapshotState("loading");
-        setSnapshotStatus("Loading cached NAIADD production snapshot...");
-
-        const cachedMeta = getCachedSnapshotMetadata();
-        const rows = await readDashboardSnapshotRowsOnce();
-
-        if (loadState.cancelled) return;
-
-        const meta = getCachedSnapshotMetadata();
-
+  // A single reload reads both datasets. Manual sync owns the refresh so a
+  // revision event cannot overwrite its progress or final receipt.
+  const reloadDashboard = useCallback(async (request: number): Promise<boolean> => {
+    try {
+      const data = await readCoherentDashboard(getProductionRevision,async()=>{
+        const rows=await readDashboardSnapshotRowsOnce();
+        return {rows,meta:getCachedSnapshotMetadata()};
+      },loadReleaseDashboardData);
+      if (dashboardRequestRef.current!==request) return false;
+      if (data.survey.status==="fulfilled") {
+        const {rows,meta}=data.survey.value;
         setSnapshotRows(rows);
-        setSnapshotState(rows.length > 0 ? "ready" : "empty");
-        setSnapshotStatus(
-          rows.length > 0
-            ? `Production snapshot ${meta?.version ?? ""} loaded. ${meta?.publishedCheckedAt ? `Published data checked ${new Date(meta.publishedCheckedAt).toLocaleString()}.` : "Published deltas not yet synchronized; use Sync Database."}`
-            : cachedMeta
-              ? "The cached production snapshot contained no dashboard records."
-              : 'No cached production database is available. Click "Sync Database" to download one.',
-        );
-      } catch (error) {
-        if (loadState.cancelled) return;
-
-        console.error("Unable to load cached NAIADD snapshot dashboard metrics:", error);
-
-        setSnapshotRows([]);
+        setSurveyCheckedAt(meta?.publishedCheckedAt);
+        setSnapshotState(rows.length ? "ready" : "empty");
+        setSnapshotStatus(meta ? `Survey: ${meta.version}${meta.publishedCheckedAt ? " · checked "+new Date(meta.publishedCheckedAt).toLocaleString() : " · not yet synchronized"}` : "Survey: no cached database");
+      } else {
         setSnapshotState("error");
-        setSnapshotStatus(
-          error instanceof Error
-            ? error.message
-            : "Unable to read the cached NAIADD production snapshot.",
-        );
+        const error=data.survey.reason;
+        setSnapshotStatus("Survey read failed: "+(error instanceof Error ? error.message : "Unable to read cached survey data."));
       }
+      if (data.release.status==="fulfilled") {
+        setReleaseDashboard(data.release.value);
+        setReleaseLoadError("");
+      } else {
+        const error=data.release.reason;
+        setReleaseLoadError("Release read failed: "+(error instanceof Error ? error.message : "Unable to read cached release data."));
+      }
+      setIsReleaseSummaryLoading(false);
+      const ready=data.survey.status==="fulfilled" && data.release.status==="fulfilled";
+      loadedRevisionRef.current=ready ? data.revision : null;
+      return ready;
+    } catch(error) {
+      if (dashboardRequestRef.current!==request) return false;
+      setSnapshotState("error");
+      setSnapshotStatus(error instanceof Error ? error.message : "Unable to read dashboard data.");
+      setReleaseLoadError("Release data refresh interrupted. The previous totals were retained.");
+      setIsReleaseSummaryLoading(false);
+      return false;
     }
+  },[]);
 
-    void loadSnapshotFromCache();
+  useEffect(() => () => { dashboardRequestRef.current++; },[]);
 
-    return () => {
-      loadState.cancelled = true;
-    };
-  }, [databaseRevision]);
+  useEffect(() => {
+    if (manualSyncRef.current || loadedRevisionRef.current===databaseRevision) return;
+    const request=++dashboardRequestRef.current;
+    setSnapshotState("loading");
+    setIsReleaseSummaryLoading(true);
+    void reloadDashboard(request);
+    return () => { if (dashboardRequestRef.current===request) dashboardRequestRef.current++; };
+  },[databaseRevision,reloadDashboard]);
 
   async function handleSnapshotRefresh() {
+    if (manualSyncRef.current) return;
+    manualSyncRef.current=true;
+    const request=++dashboardRequestRef.current;
+    setIsSyncing(true);
+    setSyncNotice(null);
+    setSyncMessage("Synchronizing the survey and release databases…");
     try {
-      setIsSyncing(true);
-      setSnapshotState("loading");
-      setSnapshotStatus("Syncing NAIADD production database...");
-
       const result = await forceSyncSnapshot();
-      const rows = await readDashboardSnapshotRowsOnce();
-      setSnapshotRows(rows);
-      setSnapshotState(rows.length > 0 ? "ready" : "empty");
-      setSnapshotStatus(result.message);
+      if(dashboardRequestRef.current!==request) return;
+      const ready=await reloadDashboard(request);
+      if(dashboardRequestRef.current===request) {
+        setSyncMessage(result.message+(ready ? "" : " Dashboard read incomplete; see the database status."));
+        const notice=dashboardSyncNotice(result,ready);
+        setSyncNotice(notice);
+        if(notice?.tone==="error") setShowSyncDetails(true);
+      }
     } catch (error) {
-      console.error("Unable to refresh NAIADD production snapshot:", error);
-
-      setSnapshotState(snapshotRows.length > 0 ? "ready" : "error");
-      setSnapshotStatus(
-        error instanceof Error
-          ? error.message
-          : "Unable to refresh the NAIADD production snapshot.",
-      );
+      console.error("Unable to synchronize NAIADD production databases:",error);
+      if(dashboardRequestRef.current!==request) return;
+      setSyncMessage("Synchronization failed: "+(error instanceof Error ? error.message : "Unable to synchronize both databases.")+" Previous data retained.");
+      setSyncNotice({label:"Sync failed",tone:"error"});
+      setShowSyncDetails(true);
+      // Read the retained cache, including on the first attempted sync.
+      await reloadDashboard(request);
     } finally {
-      setIsSyncing(false);
+      manualSyncRef.current=false;
+      if(dashboardRequestRef.current===request) {
+        setIsReleaseSummaryLoading(false);
+        setIsSyncing(false);
+      }
     }
   }
 
   const isSnapshotLoading = snapshotState === "loading";
+  const releaseStatus=releaseLoadError || (releaseDashboard?.synchronized
+    ? `Release: ${releaseDashboard.baseVersion ?? "cached snapshot"} · ${releaseDashboard.hosted ? "hosted base" : "bundled migration base"} · ${releaseDashboard.publishedRowCount.toLocaleString()} published batch rows`
+      + (releaseDashboard.checkedAt ? " · checked "+new Date(releaseDashboard.checkedAt).toLocaleString() : "")
+    : releaseDashboard ? "Release: historical bundled baseline only — Sync Database to check published releases." : "Release: no cached database");
+  const surveyIndicator=surveyDashboardStatus(snapshotState,isSyncing,isOnline);
+  const releaseIndicator=releaseDashboardStatus(releaseDashboard,isReleaseSummaryLoading,!!releaseLoadError,isSyncing,isOnline);
+  const checkedLabel=combinedDatabaseCheckLabel(surveyCheckedAt,releaseDashboard?.checkedAt,now);
+  const startupAlreadyReady=!!(window as Window & {__NAIADD_APP_DATA_READY__?:boolean}).__NAIADD_APP_DATA_READY__;
+  const showDatabaseLoading=isSyncing || (startupAlreadyReady && (isSnapshotLoading || isReleaseSummaryLoading));
 
   useEffect(() => {
-    if (isSnapshotLoading || isReleaseSummaryLoading) return;
+    if (isSyncing || isSnapshotLoading || isReleaseSummaryLoading) return;
 
     const startupWindow = window as Window & {
       __NAIADD_APP_DATA_READY__?: boolean;
@@ -1246,11 +1145,14 @@ export default function HomeDashboard({ profile }: HomeDashboardProps) {
 
     startupWindow.__NAIADD_APP_DATA_READY__ = true;
     window.dispatchEvent(new CustomEvent(APP_STARTUP_DATA_READY_EVENT));
-  }, [isReleaseSummaryLoading, isSnapshotLoading]);
+  }, [isSyncing, isReleaseSummaryLoading, isSnapshotLoading]);
 
 
   return (
-    <div className="home-dashboard-page">
+    <div className="home-dashboard-page" aria-busy={isSyncing || isSnapshotLoading || isReleaseSummaryLoading}>
+      {createPortal(<NavigationLoadingOverlay visible={showDatabaseLoading}
+        title={isSyncing ? "Synchronizing NAIADD" : "Loading databases"}
+        message="Preparing survey and release data" />,document.body)}
       <SceneryHeader profile={profile} isOnline={isOnline} />
 
       <section className="home-dashboard-intro">
@@ -1276,28 +1178,49 @@ export default function HomeDashboard({ profile }: HomeDashboardProps) {
       </section>
 
       <section className="home-database-toolbar" aria-label="Database snapshot status">
-        <div className="home-database-status">
-          <Database size={18} aria-hidden="true" />
+        <div className="home-database-toolbar-main">
+          <div className="home-database-status">
+            <Database size={20} aria-hidden="true" />
+            <div className="home-database-overview">
+              <strong>Production Databases</strong>
+              <div className="home-database-summary" role="status" aria-live="polite">
+                <span className="home-database-indicator survey">
+                  <span>Survey</span><span className={`home-database-indicator-state ${surveyIndicator.tone}`}>{surveyIndicator.label}</span>
+                </span>
+                <span className="home-database-indicator release">
+                  <span>Release</span><span className={`home-database-indicator-state ${releaseIndicator.tone}`}>{releaseIndicator.label}</span>
+                </span>
+                {!isSyncing && checkedLabel && <span className="home-database-checked">{checkedLabel}</span>}
+                {!isSyncing && syncNotice && <span className={`home-database-notice ${syncNotice.tone}`}>{syncNotice.label}</span>}
+              </div>
+            </div>
+          </div>
 
-          <div>
-            <strong>NAIADD Production Database</strong>
-            <span>{snapshotStatus}</span>
+          <div className="home-database-actions">
+            <button type="button" className="home-database-details-toggle"
+              aria-expanded={showSyncDetails} aria-controls="home-database-sync-details"
+              onClick={()=>setShowSyncDetails(current=>!current)}>
+              Details <ChevronDown size={15} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="home-snapshot-refresh"
+              onClick={() => void handleSnapshotRefresh()}
+              disabled={isSyncing || isSnapshotLoading || isReleaseSummaryLoading}
+            >
+              <RefreshCw size={17} aria-hidden="true" className={isSyncing ? "spinning" : ""} />
+              {isSyncing ? "Syncing" : "Sync Database"}
+            </button>
           </div>
         </div>
 
-        <button
-          type="button"
-          className="home-snapshot-refresh"
-          onClick={() => void handleSnapshotRefresh()}
-          disabled={isSyncing}
-        >
-          <RefreshCw
-            size={17}
-            aria-hidden="true"
-            className={isSyncing ? "spinning" : ""}
-          />
-          {isSyncing ? "Syncing" : "Sync Database"}
-        </button>
+        {showSyncDetails && <div id="home-database-sync-details" className="home-database-sync-details">
+          <div className="home-database-detail-grid">
+            <div><strong>Survey Database</strong><p>{snapshotStatus.replace(/^Survey: /,"")}</p></div>
+            <div><strong>Release Database</strong><p>{releaseStatus.replace(/^Release: /,"")}</p></div>
+          </div>
+          {syncMessage && <p className="home-sync-receipt" role="status">{syncMessage}</p>}
+        </div>}
       </section>
 
       <div className="home-database-metrics">
@@ -1368,6 +1291,11 @@ export default function HomeDashboard({ profile }: HomeDashboardProps) {
               isSpecies
             />
           </div>
+          {releaseDashboard && releaseDashboard.analytics.unmappedRowCount > 0 && (
+            <p className="home-release-coverage-note">
+              {releaseDashboard.analytics.unmappedRowCount.toLocaleString()} of {releaseDashboard.analytics.rowCount.toLocaleString()} release records have no usable map coordinates ({formatWholeNumber(releaseDashboard.analytics.unmappedMussels)} mussels). All are included in the totals.
+            </p>
+          )}
         </section>
       </div>
 
@@ -1440,8 +1368,8 @@ export default function HomeDashboard({ profile }: HomeDashboardProps) {
         <article className="home-panel home-chart-panel">
           <div className="home-panel-heading">
             <div>
-              <p>SPECIMEN TOTALS</p>
-              <h3>Top Species</h3>
+              <p>SURVEY SPECIMEN TOTALS</p>
+              <h3>Top Species Encountered</h3>
             </div>
           </div>
 
@@ -1451,11 +1379,24 @@ export default function HomeDashboard({ profile }: HomeDashboardProps) {
           />
         </article>
 
+        <article className="home-panel home-chart-panel home-release-chart-panel">
+          <div className="home-panel-heading">
+            <div>
+              <p>RELEASE SPECIMEN TOTALS</p>
+              <h3>Top Species Propagated</h3>
+            </div>
+          </div>
+          <ChartList
+            rows={releaseDashboard?.analytics.topSpecies ?? []}
+            emptyText="No release species totals are available."
+          />
+        </article>
+
         <article className="home-panel home-map-panel">
           <div className="home-panel-heading">
             <div>
-              <p>SURVEY COVERAGE</p>
-              <h3>Sampled Locations</h3>
+              <p>SURVEY &amp; RELEASE COVERAGE</p>
+              <h3>Sampled &amp; Release Locations</h3>
             </div>
           </div>
 

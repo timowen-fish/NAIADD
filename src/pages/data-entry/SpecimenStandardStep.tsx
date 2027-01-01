@@ -6,12 +6,14 @@ import {
   rowFromDraft, isRealMussel, hasPassData, hasRunData, incompleteRows, pageBounds, PREVIEW_PAGE_SIZE,
   type RunData, type MusselObservationTable, type MusselStandardRow,
 } from "../../services/musselEntryModel";
-import type { SpecimenFormType } from "../../types/surveySession";
+import type { SurveySpecimenFormType } from "../../types/surveySession";
+import { specimenDetailsSummary, measurementSummary } from "../../services/specimenDetailsModel";
 import "../../styles/SpecimenStandardStep.css";
+import "../../styles/SpecimenDetailsEditor.css";
 
 export type { MusselObservationTable } from "../../services/musselEntryModel";
 export type SpecimenStepProps = {
-  processingType?: SpecimenFormType;
+  processingType?: SurveySpecimenFormType;
   siteID?: string;
   onBack: () => void;
   onContinueToSaveDraft: (rows: MusselObservationTable[]) => Promise<void>;
@@ -28,7 +30,7 @@ type ProcessingConfiguration = {
 };
 
 const PROCESSING_CONFIG: Record<
-  SpecimenFormType,
+  SurveySpecimenFormType,
   ProcessingConfiguration
 > = {
   standard_mussel: {
@@ -495,10 +497,11 @@ export default function SpecimenStandardStep({
                 <th>ScientificName</th>
                 <th>Condition</th>
                 <th>Quantity</th>
-                <th>Size</th>
+                <th>Measurements</th>
                 <th>SexMaturity</th>
                 <th>QualAbundance</th>
                 <th>SpecimenNotes</th>
+                <th>Additional details</th>
               </tr>
             </thead>
 
@@ -514,10 +517,11 @@ export default function SpecimenStandardStep({
                   </td>
                   <td>{row.Condition}</td>
                   <td>{row.Quantity ?? ""}</td>
-                  <td>{row.Size}</td>
+                  <td>{measurementSummary(row)||"—"}</td>
                   <td>{row.SexMaturity}</td>
                   <td>{row.QualAbundance}</td>
                   <td>{row.SpecimenNotes}</td>
+                  <td className="specimen-detail-summary">{specimenDetailsSummary(row, false)}</td>
                 </tr>
               ))}
             </tbody>

@@ -1,0 +1,92 @@
+.entry-species-picker { position:relative; min-width:0; width:100%; }
+.entry-species-picker > input { width:100%; min-width:0; box-sizing:border-box; }
+.entry-species-options { position:fixed; z-index:2147483100; box-sizing:border-box; overflow-y:auto; border:1px solid var(--vadma-border,#4a4d55); background:var(--vadma-card-bg,#242831); border-radius:10px; padding:5px; box-shadow:0 10px 28px #0006; color:var(--vadma-text,#f8fafc); }
+.entry-species-options button { display:flex; flex-wrap:wrap; gap:4px 8px; align-items:baseline; width:100%; text-align:left; padding:7px 9px; background:transparent; color:inherit; border:0; border-radius:6px; cursor:pointer; font:inherit; }
+.entry-species-options button.selected,.entry-species-options button:hover { background:var(--vadma-input-bg,#353c47); outline:1px solid var(--vadma-accent,#ff9f43); }
+.entry-species-options small { color:var(--vadma-text-muted,#b0b6c0); font-size:.75rem; }
+.entry-species-options p,.entry-reference-notice { margin:5px; font-size:.76rem; color:var(--vadma-text-muted,#b0b6c0); white-space:normal; }
+.entry-multi-picker { min-width:0; border:1px solid var(--vadma-border,#4a4d55); border-radius:9px; background:var(--vadma-input-bg,#1c2028); color:var(--vadma-text,#f8fafc); }
+.entry-multi-picker > summary { cursor:pointer; padding:9px 11px; font-size:.86rem; line-height:1.4; overflow-wrap:anywhere; }
+.entry-multi-panel { padding:8px; display:grid; gap:7px; }
+.entry-multi-panel input:not([type=checkbox]) { min-width:0; width:100%; box-sizing:border-box; padding:8px; font:inherit; background:var(--vadma-input-bg,#20242c); color:inherit; border:1px solid var(--vadma-border,#4a4d55); border-radius:7px; }
+.entry-multi-options { max-height:180px; overflow-y:auto; display:grid; gap:3px; }
+.entry-multi-options label { display:flex!important; align-items:flex-start; gap:8px; padding:5px; font-size:.8rem; font-weight:500; cursor:pointer; }
+.entry-multi-options label input { width:auto!important; min-width:0!important; flex:none; accent-color:var(--vadma-accent,#ff9f43); margin:2px 0!important; }
+.entry-multi-custom { display:flex; align-items:center; gap:5px; }
+.entry-multi-custom input { flex:1; }
+.entry-multi-panel button { padding:7px 9px; color:inherit; background:transparent; border:1px solid var(--vadma-border,#4a4d55); border-radius:7px; cursor:pointer; font:inherit; font-size:.78rem; }
+.entry-multi-panel button:disabled{opacity:.45;cursor:not-allowed}
+
+/* Shared, anchored reference dropdowns; no lists are mounted until opened. */
+.entry-species-picker > input { padding-right:38px!important; }
+.entry-species-picker > .entry-species-toggle {
+  position:absolute; right:4px; top:5px;
+  width:29px; height:29px; padding:0; display:grid; place-items:center;
+  color:var(--vadma-text,#f8fafc); background:transparent;
+  border:0; border-radius:6px; cursor:pointer; font:inherit; font-size:1rem;
+}
+.entry-species-picker > .entry-species-toggle:hover { background:var(--vadma-input-bg,#353c47); }
+.entry-multi-picker { border:0; background:transparent; width:100%; }
+.entry-multi-picker > .entry-multi-trigger {
+  display:flex; align-items:center; gap:8px; width:100%; min-width:0;
+  min-height:40px; padding:9px 11px; border:1px solid var(--vadma-border,#4a4d55);
+  border-radius:10px; background:var(--vadma-input-bg,#1c2028);
+  color:var(--vadma-text,#f8fafc); font:inherit; font-size:.86rem; text-align:left; cursor:pointer;
+}
+.entry-multi-trigger:focus-visible { outline:2px solid var(--vadma-accent,#ff9f43); outline-offset:-2px; }
+.entry-multi-trigger .entry-multi-value,.entry-multi-trigger .entry-multi-placeholder { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.entry-multi-placeholder { color:var(--vadma-text-muted,#aeb4bd); }
+.entry-multi-caret { flex:none; }
+.entry-multi-picker.compact > .entry-multi-trigger { height:42px; border:0; border-radius:0; background:transparent; font-size:.84rem; }
+.entry-multi-panel {
+  position:fixed; z-index:2147483101; box-sizing:border-box; padding:10px;
+  display:flex; flex-direction:column; gap:8px; overflow:auto;
+  border:1px solid var(--vadma-border,#4a4d55); border-radius:12px;
+  color:var(--vadma-text,#f8fafc); background:var(--vadma-card-bg,#242831);
+  box-shadow:0 10px 30px #0007;
+}
+.entry-multi-panel > * { flex-shrink:0; }
+.entry-multi-heading,.entry-multi-footer { display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:.82rem; }
+.entry-multi-heading span { color:var(--vadma-text-muted,#aeb4bd); white-space:nowrap; }
+.entry-multi-panel .entry-multi-options { flex:1 1 auto; min-height:46px; max-height:210px; }
+.entry-multi-options label:hover { background:var(--vadma-input-bg,#353c47); border-radius:6px; }
+.entry-multi-footer .entry-multi-done { background:var(--vadma-accent-soft,#ffd29a); color:#1a1720; font-weight:800; border-color:transparent; }
+
+/* Single-choice lists use the same popover and trigger as reference multiselects. */
+.entry-single-picker > .entry-multi-trigger:disabled { opacity:.55; cursor:not-allowed; }
+.entry-single-panel { padding:5px; gap:3px; overscroll-behavior:contain; }
+.entry-single-panel button[role="option"] {
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+  width:100%; min-height:35px; border:1px solid transparent; text-align:left;
+  padding:7px 10px; border-radius:7px; font-size:.86rem; overflow-wrap:anywhere;
+}
+.entry-single-panel button[role="option"].active,
+.entry-single-panel button[role="option"]:hover {
+  background:var(--vadma-input-bg,#353c47); border-color:var(--vadma-border,#4a4d55);
+}
+.entry-single-panel button[role="option"][aria-selected="true"] {
+  color:var(--vadma-accent-soft,#ffd29a); font-weight:750;
+}
+.entry-single-panel button[role="option"] > span:first-child { min-width:0; }
+.entry-single-check { flex:none; }
+
+
+/* Opt-in search for longer single-choice lists. The existing short-list
+   DBA selectors retain the same markup and styling. */
+.entry-single-options { display:grid; gap:3px; min-height:0; overflow-y:auto; flex:1 1 auto; overscroll-behavior:contain; }
+.entry-single-panel .entry-single-search { flex:none; }
+.entry-single-search:focus-visible { outline:2px solid var(--vadma-accent,#ff9f43); outline-offset:-2px; }
+
+/* Release entry uses the same controls, not the general action-button style. */
+.release-workflow .entry-multi-picker > .entry-multi-trigger {
+  min-height:42px; padding:10px 12px; font-size:.9rem; font-weight:500;
+}
+.release-workflow .release-batch-picker {
+  display:flex; align-items:center; gap:8px; flex:1 1 200px; min-width:0;
+}
+.release-workflow .release-batch-picker > label { flex:none; font-size:.82rem; font-weight:760; }
+.release-workflow .release-batch-picker > .entry-multi-picker { flex:1; min-width:0; }
+.release-workflow .release-species-help { margin:1px 0 0; font-size:.8rem; color:var(--vadma-text-muted,#abb3bd); }
+@media(max-width:600px) {
+  .release-workflow .release-batch-picker { flex-basis:100%; order:-1; }
+}

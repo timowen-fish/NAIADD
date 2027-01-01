@@ -8,10 +8,14 @@ export type DataEntryStep =
   | "review"
   | "submit";
 
-export type SpecimenFormType =
+export type RecordKind = "survey" | "release";
+
+export type SurveySpecimenFormType =
   | "standard_mussel"
   | "quads"
   | "musselrama";
+
+export type SpecimenFormType = SurveySpecimenFormType | "release_batch";
 
 /**
  * Shared specimen row shape used by the survey session.
@@ -36,6 +40,8 @@ export interface SurveySession {
   collectionId: string;
   ownerUid: string;
   currentStep: DataEntryStep;
+  /** Missing on legacy survey drafts; never infer a release from unrelated data. */
+  recordKind?: RecordKind;
   location: LocationRecord | null;
   survey: SurveyInfoRecord | null;
   specimenFormType: SpecimenFormType | null;
